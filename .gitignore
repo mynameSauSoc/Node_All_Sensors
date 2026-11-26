@@ -9,6 +9,9 @@ sdkconfig.ci
 *.obj
 *.a
 
+# Local Wi-Fi & MQTT Secrets (KHÔNG commit lên Git)
+main/secrets.h
+
 # Editor directories
 .vscode/
 .idea/
@@ -16,7 +19,8 @@ sdkconfig.ci
 *.user
 *.workspace
 
-# OS files
+# OS & Word Reports (Không đẩy file Word nhị phân lên Git code)
+*.docx
 Thumbs.db
 Desktop.ini
 .DS_Store

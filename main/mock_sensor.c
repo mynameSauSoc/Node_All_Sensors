@@ -7,14 +7,24 @@
 #include "drv_i2c_sensors.h"
 #include "drv_adc_sensors.h"
 #include "esp_random.h"
+#include "esp_timer.h"
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
 
 /**
  * @file mock_sensor.c
- * @brief Điều phối Thu thập Cảm biến Đa tốc độ & Tính toán Điểm Tiện nghi LCS Liebig.
+ * @brief Điều phối Thu thập Cảm biến Đa tốc độ & Quản lý Cảnh báo Biên:
+ *        - Chu kỳ 1s : Đồng bộ âm học I2S, máy trạng thái LED 2 tầng, loa bíp răn đe.
+ *        - Chu kỳ 5s : Ánh sáng BH1750 & cập nhật màn hình OLED tại chỗ.
+ *        - Chu kỳ 10s: Nhiệt/ẩm SHT30, CO2 SCD40, khí độc & trạng thái nguồn UPS.
+ *        - Chu kỳ 30s: Bụi mịn Sharp GP2Y1014AU0F.
+ *
+ *        Firmware chỉ thu nhận số đo thô đã kẹp chuẩn vật lý Sanitizer;
+ *        Backend Spring Boot tính toàn bộ Điểm Tiện Nghi (Comfort Score).
  */
+
+static int64_t s_last_spk_beep_us = 0;
 
 static float random_range(float min, float max) {
     uint32_t r = esp_random();
@@ -29,116 +39,6 @@ static float random_gaussian(float mean, float stddev) {
     return mean + z0 * stddev;
 }
 
-// =============================================================================
-// THUẬT TOÁN TÍNH ĐIỂM TIỆN NGHI HỌC TẬP LIEBIG (LCS) TRÊN TẦNG BIÊN FIRMWARE
-// =============================================================================
-float compute_liebig_comfort_score(const sensor_data_t *data, char *rank_out) {
-    if (!data) return 0.0f;
-
-    // 1. Điểm Âm học (S_acoustics) theo chuẩn phòng tự học thư viện ANSI/ASA S12.60
-    float s_acoustic = 100.0f;
-    float l_avg = data->laeq_db;
-    if (l_avg <= 35.0f) {
-        s_acoustic = 100.0f;
-    } else if (l_avg <= 55.0f) {
-        s_acoustic = 100.0f - (l_avg - 35.0f) * 1.5f;
-    } else if (l_avg <= 70.0f) {
-        s_acoustic = 70.0f - (l_avg - 55.0f) * (40.0f / 15.0f);
-    } else if (l_avg <= 80.0f) {
-        s_acoustic = 30.0f - (l_avg - 70.0f) * 3.0f;
-    } else {
-        s_acoustic = 0.0f;
-    }
-    if (s_acoustic < 0.0f) s_acoustic = 0.0f;
-
-    // 2. Điểm Vi khí hậu (S_thermal) theo ASHRAE 55 (Nhiệt độ tối ưu 23.5 - 25.5°C, Ẩm 40 - 60%)
-    float s_temp = 100.0f;
-    if (data->temp >= 23.5f && data->temp <= 25.5f) {
-        s_temp = 100.0f;
-    } else if (data->temp < 23.5f) {
-        s_temp = 100.0f - (23.5f - data->temp) * 8.0f;
-    } else {
-        s_temp = 100.0f - (data->temp - 25.5f) * 8.0f;
-    }
-    if (s_temp < 0.0f) s_temp = 0.0f;
-
-    float s_rh = 100.0f;
-    if (data->rh >= 40.0f && data->rh <= 60.0f) {
-        s_rh = 100.0f;
-    } else if (data->rh < 40.0f) {
-        s_rh = 100.0f - (40.0f - data->rh) * 2.0f;
-    } else {
-        s_rh = 100.0f - (data->rh - 60.0f) * 2.0f;
-    }
-    if (s_rh < 0.0f) s_rh = 0.0f;
-
-    float s_thermal = 0.70f * s_temp + 0.30f * s_rh;
-
-    // 3. Điểm Chất lượng không khí (S_air) theo bụi mịn PM2.5 (WHO)
-    float s_air = 100.0f;
-    float pm = data->pm25;
-    if (pm <= 15.0f) {
-        s_air = 100.0f;
-    } else if (pm <= 35.0f) {
-        s_air = 100.0f - (pm - 15.0f) * 1.5f;
-    } else if (pm <= 65.0f) {
-        s_air = 70.0f - (pm - 35.0f) * (40.0f / 30.0f);
-    } else if (pm <= 100.0f) {
-        s_air = 30.0f - (pm - 65.0f) * (30.0f / 35.0f);
-    } else {
-        s_air = 0.0f;
-    }
-    if (s_air < 0.0f) s_air = 0.0f;
-
-    // 4. Điểm Ánh sáng (S_light) theo tiêu chuẩn bàn đọc EN 12464-1 (300 - 500 Lux)
-    float s_light = 100.0f;
-    float lux = data->lux;
-    if (lux >= 300.0f && lux <= 500.0f) {
-        s_light = 100.0f;
-    } else if (lux < 300.0f) {
-        s_light = (lux <= 50.0f) ? 0.0f : (lux - 50.0f) / 2.5f;
-    } else {
-        s_light = (lux <= 1000.0f) ? (100.0f - (lux - 500.0f) * 0.1f) : 50.0f;
-    }
-    if (s_light < 0.0f) s_light = 0.0f;
-
-    // Trọng số cơ bản cho phòng học STUDY_ROOM: Âm học 0.35, Bụi 0.30, Nhiệt ẩm 0.20, Ánh sáng 0.15
-    float w_acoustic = 0.35f, w_air = 0.30f, w_thermal = 0.20f, w_light = 0.15f;
-    float weighted_sum = w_acoustic * s_acoustic + w_air * s_air + w_thermal * s_thermal + w_light * s_light;
-
-    // Thanh gỗ ngắn nhất (Nguyên lý Liebig)
-    float min_score = s_acoustic;
-    if (s_air < min_score) min_score = s_air;
-    if (s_thermal < min_score) min_score = s_thermal;
-    if (s_light < min_score) min_score = s_light;
-
-    float bottleneck_ratio = (weighted_sum > 0.0f) ? (min_score / weighted_sum) : 0.0f;
-    if (bottleneck_ratio > 1.0f) bottleneck_ratio = 1.0f;
-
-    // Công thức gating phi tuyến Liebig:
-    float lcs = weighted_sum * (0.30f + 0.70f * bottleneck_ratio);
-    if (lcs < 0.0f) lcs = 0.0f;
-    if (lcs > 100.0f) lcs = 100.0f;
-
-    // Xác định Hạng Tiện Nghi
-    const char *rank = "Poor";
-    if (lcs >= 90.0f)      rank = "Platinum";
-    else if (lcs >= 75.0f) rank = "Gold";
-    else if (lcs >= 60.0f) rank = "Silver";
-    else if (lcs >= 45.0f) rank = "Bronze";
-    else                   rank = "Poor";
-
-    if (rank_out) {
-        strncpy(rank_out, rank, 15);
-        rank_out[15] = '\0';
-    }
-
-    return roundf(lcs * 10.0f) / 10.0f;
-}
-
-// =============================================================================
-// KHỞI TẠO BỘ ĐỆM DỮ LIỆU BAN ĐẦU
-// =============================================================================
 void mock_sensor_init(sensor_data_t *data) {
     if (!data) return;
     memset(data, 0, sizeof(sensor_data_t));
@@ -146,6 +46,8 @@ void mock_sensor_init(sensor_data_t *data) {
     data->laeq_db        = 41.5f;
     data->laeq_bg_db     = 40.2f;
     data->spl_peak_db    = 44.8f;
+    data->inst_db        = 41.5f;
+    data->tier2_anomaly  = false;
     data->librarian_spk  = 0;
 
     data->temp           = 24.8f;
@@ -167,105 +69,114 @@ void mock_sensor_init(sensor_data_t *data) {
     data->offline_cached = 0;
     data->wifi_rssi      = -55;
 
-    data->lcs_score      = compute_liebig_comfort_score(data, data->lcs_rank);
-    data->telegram_alert = 0;
+    data->alert_flag     = 0;
     strcpy(data->status, "GREEN_NORMAL");
-    strcpy(data->alert_msg, "Hệ thống hoạt động bình thường - Không gian yên tĩnh đạt chuẩn");
+    strcpy(data->alert_msg, "He thong hoat dong binh thuong - Khong gian yen tinh dat chuan");
 }
 
-// =============================================================================
-// CẬP NHẬT CẢM BIẾN ĐA TỐC ĐỘ (MULTI-RATE SAMPLING)
-// =============================================================================
 bool mock_sensor_update_multirate(sensor_data_t *data, uint32_t tick_sec) {
     if (!data) return false;
 
-    int prev_alert = data->telegram_alert;
+    int prev_alert = data->alert_flag;
+    char prev_status[24];
+    snprintf(prev_status, sizeof(prev_status), "%s", data->status);
+
     const node_runtime_cfg_t *cfg = ota_remote_cfg_get();
     uint16_t mask = (cfg != NULL) ? cfg->sensor_mask : ROLE_MASK_ALL_SENSORS;
     bool is_mock  = (cfg != NULL) ? (cfg->use_mock_mode != 0) : (USE_MOCK_SENSOR_MODE != 0);
 
     // -------------------------------------------------------------------------
-    // 1. NHÓM ĐO TỨC THỜI (MỖI 1 GIÂY): Âm thanh I2S INMP441, Loa & 3 Đèn LED rời
+    // 1. NHÓM ĐO TỨC THỜI (MỖI 1 GIÂY): Âm thanh I2S INMP441 & LED 2 tầng
     // -------------------------------------------------------------------------
     if (mask & SENSOR_MASK_INMP441) {
         audio_i2s_process(data, is_mock);
     } else {
-        data->laeq_db     = 30.0f;
-        data->spl_peak_db = 30.0f;
+        data->laeq_db       = SANITIZER_NOISE_MIN_DB;
+        data->spl_peak_db   = SANITIZER_NOISE_MIN_DB;
+        data->inst_db       = SANITIZER_NOISE_MIN_DB;
+        data->tier2_anomaly = false;
         data->librarian_spk = 0;
     }
 
     if (mask & SENSOR_MASK_LED3) {
-        led_alert_set_state(data->laeq_db, data->status);
+        if (is_mock) {
+            led_alert_update_level(data->laeq_db, data->spl_peak_db, data->status);
+        } else {
+            // Phần cứng thật: audio_dsp_task đã nạp vào led_alert_update_level, ở đây chỉ đọc trạng thái
+            led_alert_get_status(data->status, sizeof(data->status));
+        }
     } else {
         strcpy(data->status, "GREEN_NORMAL");
     }
 
+    // Loa 1W phát bíp răn đe ngoài luồng DMA (cooldown 30s; tự tắt khi STAFF_DISPATCHED)
+    if ((mask & SENSOR_MASK_SPK) && led_alert_should_beep()) {
+        int64_t now_us = esp_timer_get_time();
+        if (s_last_spk_beep_us == 0 || (now_us - s_last_spk_beep_us) >= (int64_t)SPEAKER_COOLDOWN_MS * 1000LL) {
+            s_last_spk_beep_us = now_us;
+            audio_i2s_play_alert_tone();
+        }
+    }
+
     // -------------------------------------------------------------------------
-    // 2. NHÓM ĐO MỖI 5 GIÂY: Độ rọi ánh sáng BH1750 (I2C 0x23)
+    // 2. NHÓM ĐO MỖI 5 GIÂY: Độ rọi ánh sáng BH1750 (I2C 0x23) & OLED
     // -------------------------------------------------------------------------
     if (tick_sec % LUX_SAMPLE_PERIOD_SEC == 0) {
         if (mask & SENSOR_MASK_BH1750) {
             if (!is_mock) {
                 float read_lux = 0.0f;
                 if (drv_bh1750_read_lux(&read_lux) == ESP_OK) {
-                    data->lux = read_lux;
+                    data->lux = app_clampf(read_lux, SANITIZER_LUX_MIN, SANITIZER_LUX_MAX);
                 }
             } else {
-                // Giả lập ánh sáng bàn đọc sách thư viện ổn định quanh 465 Lux
-                data->lux = roundf(random_gaussian(465.0f, 8.0f));
-                if (data->lux < 0.0f) data->lux = 0.0f;
+                data->lux = app_clampf(roundf(random_gaussian(465.0f, 8.0f)),
+                                       SANITIZER_LUX_MIN, SANITIZER_LUX_MAX);
             }
         }
     }
 
-    // Luôn cập nhật hiển thị OLED
     if (mask & SENSOR_MASK_OLED) {
         drv_oled_update(data);
     }
 
     // -------------------------------------------------------------------------
-    // 3. NHÓM ĐO MỖI 10 GIÂY: Vi khí hậu SHT30 (0x44), CO2 SCD40 (0x62), Khí độc & Pin
+    // 3. NHÓM ĐO MỖI 10 GIÂY: Vi khí hậu SHT30, CO2 SCD40, Khí độc & Nguồn UPS
     // -------------------------------------------------------------------------
     if (tick_sec % ENV_GAS_SAMPLE_PERIOD_SEC == 0) {
-        // --- CO2 Sensirion SCD40 ---
         if (mask & SENSOR_MASK_SCD40) {
             if (!is_mock) {
                 uint16_t read_co2 = 0;
                 float scd_t = 0.0f, scd_rh = 0.0f;
                 if (drv_scd40_read_measurement(&read_co2, &scd_t, &scd_rh) == ESP_OK && read_co2 > 0) {
                     data->co2_ppm = read_co2;
-                    // Nếu không có SHT30, dùng nhiệt/ẩm từ SCD40
                     if (!(mask & SENSOR_MASK_SHT30) && scd_t > 0.0f) {
-                        data->temp = scd_t;
-                        data->rh   = scd_rh;
+                        data->temp = app_clampf(scd_t, SANITIZER_TEMP_MIN_C, SANITIZER_TEMP_MAX_C);
+                        data->rh   = app_clampf(scd_rh, SANITIZER_RH_MIN_PCT, SANITIZER_RH_MAX_PCT);
                     }
                 }
             } else {
-                // Mô phỏng CO2 phòng đọc thông thoáng quanh 580 ppm
-                data->co2_ppm = (uint16_t)random_gaussian(580.0f, 15.0f);
+                float sim_co2 = app_clampf(random_gaussian(580.0f, 15.0f),
+                                           (float)SANITIZER_CO2_MIN_PPM, (float)SANITIZER_CO2_MAX_PPM);
+                data->co2_ppm = (uint16_t)sim_co2;
             }
         }
 
-        // --- Nhiệt độ & Độ ẩm SHT30 ---
         if (mask & SENSOR_MASK_SHT30) {
             if (!is_mock) {
                 float t = 0.0f, rh = 0.0f;
                 if (drv_sht30_read_temp_rh(&t, &rh) == ESP_OK) {
-                    data->temp = t;
-                    data->rh   = rh;
+                    data->temp = app_clampf(t, SANITIZER_TEMP_MIN_C, SANITIZER_TEMP_MAX_C);
+                    data->rh   = app_clampf(rh, SANITIZER_RH_MIN_PCT, SANITIZER_RH_MAX_PCT);
                     drv_sht30_set_heater(rh > 90.0f);
                 }
             } else {
-                // Mô phỏng dao động nhiệt ẩm nhẹ theo thời gian thực
                 float t_sim = 24.8f + 0.4f * sinf((float)tick_sec * 0.02f) + random_range(-0.1f, 0.1f);
                 float rh_sim = 53.5f + 1.2f * cosf((float)tick_sec * 0.015f) + random_range(-0.3f, 0.3f);
-                data->temp = roundf(t_sim * 10.0f) / 10.0f;
-                data->rh   = roundf(rh_sim * 10.0f) / 10.0f;
+                data->temp = app_clampf(roundf(t_sim * 10.0f) / 10.0f, SANITIZER_TEMP_MIN_C, SANITIZER_TEMP_MAX_C);
+                data->rh   = app_clampf(roundf(rh_sim * 10.0f) / 10.0f, SANITIZER_RH_MIN_PCT, SANITIZER_RH_MAX_PCT);
             }
         }
 
-        // --- Cụm Khí độc SO2 / NO2 / VOCs ---
         if (mask & SENSOR_MASK_GAS) {
             if (!is_mock) {
                 drv_gas_sensors_read(&data->so2_ppb, &data->no2_ppb, &data->voc_ppb);
@@ -276,7 +187,6 @@ bool mock_sensor_update_multirate(sensor_data_t *data, uint32_t tick_sec) {
             }
         }
 
-        // --- Nguồn Pin UPS & Điện lưới ---
         if (!is_mock) {
             drv_ups_power_read(&data->power_mode, &data->battery_pct);
         } else {
@@ -286,64 +196,65 @@ bool mock_sensor_update_multirate(sensor_data_t *data, uint32_t tick_sec) {
     }
 
     // -------------------------------------------------------------------------
-    // 4. NHÓM ĐO MỖI 30 GIÂY: Bụi mịn Sharp GP2Y1014AU0F (Xung 280us + ADC1_CH2 x1.5)
+    // 4. NHÓM ĐO MỖI 30 GIÂY: Bụi mịn Sharp GP2Y1014AU0F
     // -------------------------------------------------------------------------
     if (tick_sec % PM25_SAMPLE_PERIOD_SEC == 0) {
         if (mask & SENSOR_MASK_PM25) {
             if (!is_mock) {
                 drv_dust_read_all_fractions(&data->pm1_0, &data->pm25, &data->pm4_0, &data->pm10);
             } else {
-                // Mô phỏng nồng độ bụi phòng đọc điều hòa chuẩn sạch
-                float sim_pm25 = random_gaussian(13.2f, 1.5f);
-                if (sim_pm25 < 0.0f) sim_pm25 = 0.0f;
+                float sim_pm25 = app_clampf(random_gaussian(13.2f, 1.5f),
+                                            SANITIZER_PM_MIN_UGM3, SANITIZER_PM_MAX_UGM3);
                 data->pm25  = roundf(sim_pm25 * 10.0f) / 10.0f;
-                data->pm1_0 = roundf(data->pm25 * 0.55f * 10.0f) / 10.0f;
-                data->pm4_0 = roundf(data->pm25 * 1.15f * 10.0f) / 10.0f;
-                data->pm10  = roundf(data->pm25 * 1.35f * 10.0f) / 10.0f;
+                data->pm1_0 = app_clampf(roundf(data->pm25 * 0.55f * 10.0f) / 10.0f, SANITIZER_PM_MIN_UGM3, SANITIZER_PM_MAX_UGM3);
+                data->pm4_0 = app_clampf(roundf(data->pm25 * 1.15f * 10.0f) / 10.0f, SANITIZER_PM_MIN_UGM3, SANITIZER_PM_MAX_UGM3);
+                data->pm10  = app_clampf(roundf(data->pm25 * 1.35f * 10.0f) / 10.0f, SANITIZER_PM_MIN_UGM3, SANITIZER_PM_MAX_UGM3);
             }
         }
     }
 
     // -------------------------------------------------------------------------
-    // 5. TÍNH ĐIỂM TIỆN NGHI HỌC TẬP LIEBIG LCS & KIỂM TRA NGƯỠNG CẢNH BÁO
+    // 5. KIỂM TRA NGƯỠNG CẢNH BÁO TẠI BIÊN (CHỐNG DỘI SPAM MQTT)
     // -------------------------------------------------------------------------
-    data->lcs_score = compute_liebig_comfort_score(data, data->lcs_rank);
     data->offline_cached = offline_storage_get_count();
 
-    bool noise_exceed = ((mask & SENSOR_MASK_INMP441) && (data->laeq_db > NOISE_LIMIT_WARN_DB));
+    bool is_red_state = (strcmp(data->status, "RED_ALERT") == 0);
     bool env_exceed   = (((mask & SENSOR_MASK_SCD40) && data->co2_ppm > CO2_LIMIT_ALERT_PPM) ||
                          ((mask & (SENSOR_MASK_SHT30 | SENSOR_MASK_SCD40)) && data->rh > RH_LIMIT_ALERT_PERCENT) ||
-                         ((mask & SENSOR_MASK_PM25) && data->pm25 > PM25_LIMIT_ALERT_UGM3) ||
-                         (data->lcs_score < 50.0f));
+                         ((mask & SENSOR_MASK_PM25) && data->pm25 > PM25_LIMIT_ALERT_UGM3));
 
     const char *node_id = (cfg != NULL) ? cfg->node_id : DEFAULT_HARDWARE_ID;
 
-    if (noise_exceed) {
-        data->telegram_alert = 1;
+    if (is_red_state) {
+        data->alert_flag = 1;
         snprintf(data->alert_msg, sizeof(data->alert_msg),
-                 "🚨 [CẢNH BÁO ĐỎ - %s] Độ ồn %.1f dBA (vượt ngưỡng 55 dBA, ồn nền %.1f dBA)! "
-                 "LCS=%.1f [%s]. Đã bật Loa nhắc nhở!",
-                 node_id, data->laeq_db, data->laeq_bg_db, data->lcs_score, data->lcs_rank);
+                 "[CANH BAO DO - %s] Do on %.1f dBA / Dinh %.1f dBA (> 65 dBA) -> LED Do nhay %d Hz!",
+                 node_id, data->laeq_db, data->spl_peak_db, LED_BLINK_FREQ_HZ);
     } else if (env_exceed) {
-        data->telegram_alert = 1;
+        data->alert_flag = 1;
         snprintf(data->alert_msg, sizeof(data->alert_msg),
-                 "⚠️ [CẢNH BÁO VI KHÍ HẬU - %s] Thông số vượt ngưỡng: "
-                 "CO2=%u ppm, Ẩm=%.1f%%, PM2.5=%.1f, LCS=%.1f [%s]!",
-                 node_id, data->co2_ppm, data->rh, data->pm25, data->lcs_score, data->lcs_rank);
-    } else if ((mask & SENSOR_MASK_INMP441) && (data->laeq_db > NOISE_LIMIT_SAFE_DB)) {
-        data->telegram_alert = 0;
+                 "[CANH BAO VI KHI HAU - %s] CO2=%u ppm, Am=%.1f%%, PM2.5=%.1f ug/m3",
+                 node_id, data->co2_ppm, data->rh, data->pm25);
+    } else if (strcmp(data->status, "STAFF_DISPATCHED") == 0) {
+        data->alert_flag = 0;
         snprintf(data->alert_msg, sizeof(data->alert_msg),
-                 "🔵 [NHẮC NHỞ - %s] Độ ồn %.1f dBA (45-55 dBA) - LED Xanh dương sáng nhắc sinh viên",
+                 "[DA TIEP NHAN - %s] Thu thu dang xu ly su co (%.1f dBA)",
+                 node_id, data->laeq_db);
+    } else if (strcmp(data->status, "BLUE_WARNING") == 0) {
+        data->alert_flag = 0;
+        snprintf(data->alert_msg, sizeof(data->alert_msg),
+                 "[NHAC NHO - %s] Do on %.1f dBA (45-65 dBA) - LED Xanh duong canh bao",
                  node_id, data->laeq_db);
     } else {
-        data->telegram_alert = 0;
+        data->alert_flag = 0;
         snprintf(data->alert_msg, sizeof(data->alert_msg),
-                 "🟢 [AN TOÀN - %s] Môi trường học tập lý tưởng (LCS=%.1f [%s])",
-                 node_id, data->lcs_score, data->lcs_rank);
+                 "[AN TOAN - %s] Moi truong yen tinh (%.1f dBA)",
+                 node_id, data->laeq_db);
     }
 
-    if (noise_exceed || (data->telegram_alert == 1 && prev_alert == 0)) {
-        return true; // Kích hoạt sự kiện gửi ngay lập tức
+    bool status_changed = (strcmp(prev_status, data->status) != 0);
+    if (status_changed || (data->alert_flag == 1 && prev_alert == 0)) {
+        return true; // Chỉ bắn gói khẩn khi chuyển trạng thái
     }
     return false;
 }

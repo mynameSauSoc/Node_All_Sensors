@@ -99,9 +99,8 @@ float drv_sharp_gp2y10_read_pm25(void) {
     // PM2.5 (ug/m3) = (0.17 * Vo - 0.1) * 1000
     float pm25_ugm3 = (0.17f * vo - 0.1f) * 1000.0f;
 
-    // Kẹp ngưỡng vật lý an toàn: Không âm (Server loại bỏ giá trị âm), tối đa 1000 ug/m3
-    if (pm25_ugm3 < 0.0f) pm25_ugm3 = 0.0f;
-    if (pm25_ugm3 > 1000.0f) pm25_ugm3 = 1000.0f;
+    // Kẹp ngưỡng vật lý chuẩn Sanitizer Backend: [0.0, 1000.0] ug/m3 (không gửi số âm hoặc > 1000)
+    pm25_ugm3 = app_clampf(pm25_ugm3, SANITIZER_PM_MIN_UGM3, SANITIZER_PM_MAX_UGM3);
 
     ESP_LOGD(TAG, "[SHARP DUST] Raw=%d, V_ADC=%.3fV, Vo=%.3fV (x1.5), PM2.5=%.1f ug/m3",
              adc_raw, v_adc, vo, pm25_ugm3);
@@ -114,9 +113,10 @@ void drv_dust_read_all_fractions(float *pm1_0, float *pm2_5, float *pm4_0, float
     if (pm2_5) *pm2_5 = pm25;
 
     // Ước lượng các phân đoạn kích thước hạt bụi theo mô hình khí dung phòng đọc thư viện
-    if (pm1_0) *pm1_0 = pm25 * 0.55f;
-    if (pm4_0) *pm4_0 = pm25 * 1.15f;
-    if (pm10)  *pm10  = pm25 * 1.35f;
+    // và kẹp trần 1000.0 ug/m3 cho TỪNG kênh để không kích hoạt lỗi SENSOR_MALFUNCTION trên Server.
+    if (pm1_0) *pm1_0 = app_clampf(pm25 * 0.55f, SANITIZER_PM_MIN_UGM3, SANITIZER_PM_MAX_UGM3);
+    if (pm4_0) *pm4_0 = app_clampf(pm25 * 1.15f, SANITIZER_PM_MIN_UGM3, SANITIZER_PM_MAX_UGM3);
+    if (pm10)  *pm10  = app_clampf(pm25 * 1.35f, SANITIZER_PM_MIN_UGM3, SANITIZER_PM_MAX_UGM3);
 }
 
 // Đọc nồng độ khí độc SO2, NO2, VOCs từ các kênh ADC qua mạch tiền khuếch đại AFE

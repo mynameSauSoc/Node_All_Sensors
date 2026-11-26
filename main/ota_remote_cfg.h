@@ -6,11 +6,16 @@
 
 /**
  * @file ota_remote_cfg.h
- * @brief Module Quản lý Từ xa qua Wi-Fi & Bộ nhớ NVS (Zero-Touch Remote Management)
- *        - Cấu hình vai trò Node (Node 1 Bàn / Node 2 Cột / Node 3 Kệ sách / All Sensors)
- *        - Bật/tắt cảm biến động (Plug-and-Play Bitmask)
- *        - Đổi Wi-Fi & IP Mosquitto Broker từ xa qua MQTT hoặc Web Portal
- *        - Nạp firmware mới qua Wi-Fi (HTTP OTA)
+ * @brief Quản lý Cấu hình Từ xa, NVS Flash, Web Captive Portal & MQTT Commands.
+ *
+ * Chức năng chính:
+ *  1. Lưu/khôi phục cấu hình vận hành trong Flash NVS (không mất khi mất điện).
+ *  2. Tự động thăm dò cảm biến I2C đang cắm khi khởi động (Plug-and-Play Bitmask).
+ *  3. Tiếp nhận lệnh điều khiển qua MQTT topic `devices/{hardwareId}/command`:
+ *     - Lệnh 2 tầng Backend: `{"command":"SET_LED_STATE","led_state":"..."}`.
+ *     - Lệnh quản trị từ xa: `{"cmd":"ota"|"config"|"wifi", ...}`.
+ *  4. Mở Wi-Fi AP "TQB_NODE_SETUP" kèm Web Portal tại http://192.168.4.1/
+ *     để kỹ thuật viên nạp Wi-Fi, Broker URI, MQTT User/Pass, Hardware ID, Room ID.
  */
 
 #define SENSOR_MASK_INMP441     (1 << 0)  // Micro I2S INMP441
@@ -29,16 +34,17 @@
 #define ROLE_MASK_ALL_SENSORS   (0x01FF)
 
 typedef struct {
-    char     room_id[16];       // "P411"
-    char     node_id[32];       // "Node_All_Sensors" (hardware_id)
+    char     room_id[32];       // Mã phòng đọc (vd: "ROOM_101", "TQB_301")
+    char     node_id[64];       // Hardware ID trên topic & JSON (vd: "Node_All_Sensors")
     uint8_t  node_role;         // 1: Bàn | 2: Cột | 3: Kệ | 4: All Sensors
-    uint16_t sensor_mask;       // Bitmask các cảm biến đang bật
+    uint16_t sensor_mask;       // Bitmask các cảm biến đang kích hoạt
     uint8_t  use_mock_mode;     // 1: Giả lập kiểm thử | 0: Phần cứng thật
-    char     wifi_ssid[32];     // Wi-Fi SSID
-    char     wifi_pass[64];     // Wi-Fi Pass
-    char     mqtt_uri[96];      // URI Mosquitto Broker ("mqtt://192.168.1.100:1883")
-    char     mqtt_user[32];     // Username ("aiot_backend")
-    char     mqtt_pass[32];     // Password ("aiot_backend_password_123")
+    char     wifi_ssid[32];     // Tên mạng Wi-Fi
+    char     wifi_pass[64];     // Mật khẩu Wi-Fi
+    char     mqtt_uri[128];     // URI Mosquitto Broker (vd: "mqtt://192.168.1.100:1883")
+    char     mqtt_user[64];     // MQTT Username (PHẢI trùng node_id theo Mosquitto ACL %u)
+    char     mqtt_pass[64];     // MQTT Password / Secret (đủ chỗ cho khóa >= 32 ký tự)
+    uint8_t  mqtt_tls_enabled;  // 0: TCP 1883 | 1: MQTTS TLS 8883
 } node_runtime_cfg_t;
 
 esp_err_t ota_remote_cfg_init(void);

@@ -282,7 +282,7 @@ esp_err_t drv_bh1750_read_lux(float *lux_out) {
     }
 
     uint16_t raw_val = ((uint16_t)raw[0] << 8) | raw[1];
-    *lux_out = (float)raw_val / 1.2f; // Quy đổi theo độ nhạy quang học Datasheet BH1750
+    *lux_out = app_clampf((float)raw_val / 1.2f, SANITIZER_LUX_MIN, SANITIZER_LUX_MAX); // Quy đổi Datasheet BH1750
     return ESP_OK;
 }
 
@@ -311,8 +311,10 @@ esp_err_t drv_sht30_read_temp_rh(float *temp_out, float *rh_out) {
     uint16_t raw_temp = ((uint16_t)buf[0] << 8) | buf[1];
     uint16_t raw_rh   = ((uint16_t)buf[3] << 8) | buf[4];
 
-    if (temp_out) *temp_out = -45.0f + 175.0f * ((float)raw_temp / 65535.0f);
-    if (rh_out)   *rh_out   = 100.0f * ((float)raw_rh / 65535.0f);
+    if (temp_out) *temp_out = app_clampf(-45.0f + 175.0f * ((float)raw_temp / 65535.0f),
+                                         SANITIZER_TEMP_MIN_C, SANITIZER_TEMP_MAX_C);
+    if (rh_out)   *rh_out   = app_clampf(100.0f * ((float)raw_rh / 65535.0f),
+                                         SANITIZER_RH_MIN_PCT, SANITIZER_RH_MAX_PCT);
 
     return ESP_OK;
 }
@@ -340,15 +342,22 @@ esp_err_t drv_scd40_read_measurement(uint16_t *co2_out, float *temp_out, float *
         return ESP_ERR_INVALID_CRC;
     }
 
-    if (co2_out) *co2_out = ((uint16_t)buf[0] << 8) | buf[1];
+    uint16_t raw_co2 = ((uint16_t)buf[0] << 8) | buf[1];
+    if (raw_co2 > 0) {
+        if (raw_co2 < SANITIZER_CO2_MIN_PPM) raw_co2 = SANITIZER_CO2_MIN_PPM;
+        if (raw_co2 > SANITIZER_CO2_MAX_PPM) raw_co2 = SANITIZER_CO2_MAX_PPM;
+    }
+    if (co2_out) *co2_out = raw_co2;
 
     if (temp_out != NULL && sensirion_crc8(&buf[3], 2) == buf[5]) {
         uint16_t raw_t = ((uint16_t)buf[3] << 8) | buf[4];
-        *temp_out = -45.0f + 175.0f * ((float)raw_t / 65535.0f);
+        *temp_out = app_clampf(-45.0f + 175.0f * ((float)raw_t / 65535.0f),
+                               SANITIZER_TEMP_MIN_C, SANITIZER_TEMP_MAX_C);
     }
     if (rh_out != NULL && sensirion_crc8(&buf[6], 2) == buf[8]) {
         uint16_t raw_rh = ((uint16_t)buf[6] << 8) | buf[7];
-        *rh_out = 100.0f * ((float)raw_rh / 65535.0f);
+        *rh_out = app_clampf(100.0f * ((float)raw_rh / 65535.0f),
+                             SANITIZER_RH_MIN_PCT, SANITIZER_RH_MAX_PCT);
     }
     return ESP_OK;
 }
@@ -361,12 +370,8 @@ void drv_oled_update(const sensor_data_t *data) {
 
     char line1[32], line2[32], line3[32], line4[32];
 
-    // Dòng 1: TQB SMARTLIB & Điểm LCS / Hạng tiện nghi
-    if (data->lcs_score > 0.0f) {
-        snprintf(line1, sizeof(line1), "TQB: LCS %.0f [%s]", data->lcs_score, data->lcs_rank);
-    } else {
-        snprintf(line1, sizeof(line1), "TQB: %s", data->status);
-    }
+    // Dòng 1: Trạng thái yên tĩnh / cảnh báo tại chỗ
+    snprintf(line1, sizeof(line1), "TQB: %s", data->status);
 
     // Dòng 2: Độ ồn LAeq
     if (data->laeq_db >= 30.0f) {

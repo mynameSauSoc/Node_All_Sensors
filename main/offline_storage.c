@@ -11,6 +11,8 @@
 /**
  * @file offline_storage.c
  * @brief Lưu trữ nhị phân 64-byte trên phân vùng SPIFFS 1MB và xả bù (Replay) lên MQTT.
+ *        - Bảo toàn toàn bộ bản ghi lịch sử khi mất Wi-Fi/Broker.
+ *        - Khi xả bù: gắn `"is_replay": true` và kẹp chuẩn vật lý Sanitizer Backend.
  */
 
 static const char *TAG = "OFFLINE_STORAGE";
@@ -54,7 +56,7 @@ bool offline_storage_save(const sensor_data_t *data) {
         return false;
     }
 
-    // Nếu đạt giới hạn ~14,680 bản ghi, xoay vòng file
+    // Nếu đạt giới hạn ~14,680 bản ghi (1MB), xoay vòng FIFO để ghi dữ liệu mới
     if (s_cached_count >= OFFLINE_STORAGE_MAX_RECORDS) {
         ESP_LOGW(TAG, "Flash 1MB day -> Xoay vong FIFO de ghi ban ghi moi");
         unlink(OFFLINE_FILE_PATH);
@@ -84,7 +86,7 @@ bool offline_storage_save(const sensor_data_t *data) {
     rec.voc_ppb        = data->voc_ppb;
     rec.co2_ppm        = data->co2_ppm;
     rec.librarian_spk  = (uint8_t)data->librarian_spk;
-    rec.telegram_alert = (uint8_t)data->telegram_alert;
+    rec.alert_flag     = (uint8_t)data->alert_flag;
     rec.power_mode     = (uint8_t)data->power_mode;
     rec.battery_pct    = (uint8_t)data->battery_pct;
     memcpy(rec.status, data->status, sizeof(rec.status) - 1);
@@ -100,7 +102,7 @@ bool offline_storage_save(const sensor_data_t *data) {
     fclose(f);
     s_cached_count++;
 
-    ESP_LOGW(TAG, "💾 [MAT MANG / PIN UPS] Da luu ban ghi 64-byte vao Flash SPIFFS (Tong ton dong: %u goi)",
+    ESP_LOGW(TAG, "💾 [MAT MANG / PIN UPS] Da luu ban ghi 64-byte vao Flash SPIFFS (Ton dong: %u goi)",
              (unsigned int)s_cached_count);
     return true;
 }
@@ -140,53 +142,50 @@ void offline_storage_flush_batch(esp_mqtt_client_handle_t mqtt_client, const cha
     while (sent_in_batch < OFFLINE_REPLAY_BATCH_SIZE &&
            fread(&rec, sizeof(offline_record_64b_t), 1, f) == 1) {
 
-        // Timestamp: Nếu hợp lệ (> 2020), đổi sang milliseconds
         int64_t ts_ms = (rec.timestamp > 1577836800L) ? ((int64_t)rec.timestamp * 1000LL) : 0;
-
-        float pm25 = rec.pm25;
-        float pm1_0 = pm25 * 0.55f;
-        float pm4_0 = pm25 * 1.15f;
-        float pm10  = pm25 * 1.35f;
-
-        // Kẹp chuẩn Sanitizer
-        float noise_avg = (rec.laeq_db >= 30.0f) ? rec.laeq_db : 30.0f;
-        float noise_peak = (rec.spl_peak_db >= 30.0f) ? rec.spl_peak_db : 30.0f;
-
+        char ts_part[48] = "";
         if (ts_ms > 0) {
-            snprintf(replay_payload, sizeof(replay_payload),
-                     "{\"hardware_id\":\"%s\",\"is_replay\":true,\"timestamp\":%lld,\"wifi_rssi\":-60,"
-                     "\"data\":{"
-                     "\"acoustics\":{\"noise_avg\":%.1f,\"noise_peak\":%.1f},"
-                     "\"air_quality\":{\"pm1_0\":%.1f,\"pm2_5\":%.1f,\"pm4_0\":%.1f,\"pm10\":%.1f},"
-                     "\"environment\":{\"temperature\":%.1f,\"humidity\":%.1f,\"lux\":%.1f,\"co2\":%u}"
-                     "},"
-                     "\"ups\":{\"power_mode\":%u,\"battery_pct\":%u},"
-                     "\"comfort_score\":{\"status\":\"%s\"}}",
-                     hw_id, (long long)ts_ms,
-                     noise_avg, noise_peak,
-                     pm1_0, pm25, pm4_0, pm10,
-                     rec.temp, rec.rh, rec.lux, (unsigned int)rec.co2_ppm,
-                     (unsigned int)rec.power_mode, (unsigned int)rec.battery_pct,
-                     rec.status);
-        } else {
-            snprintf(replay_payload, sizeof(replay_payload),
-                     "{\"hardware_id\":\"%s\",\"is_replay\":true,\"wifi_rssi\":-60,"
-                     "\"data\":{"
-                     "\"acoustics\":{\"noise_avg\":%.1f,\"noise_peak\":%.1f},"
-                     "\"air_quality\":{\"pm1_0\":%.1f,\"pm2_5\":%.1f,\"pm4_0\":%.1f,\"pm10\":%.1f},"
-                     "\"environment\":{\"temperature\":%.1f,\"humidity\":%.1f,\"lux\":%.1f,\"co2\":%u}"
-                     "},"
-                     "\"ups\":{\"power_mode\":%u,\"battery_pct\":%u},"
-                     "\"comfort_score\":{\"status\":\"%s\"}}",
-                     hw_id,
-                     noise_avg, noise_peak,
-                     pm1_0, pm25, pm4_0, pm10,
-                     rec.temp, rec.rh, rec.lux, (unsigned int)rec.co2_ppm,
-                     (unsigned int)rec.power_mode, (unsigned int)rec.battery_pct,
-                     rec.status);
+            snprintf(ts_part, sizeof(ts_part), "\"timestamp\":%lld,", (long long)ts_ms);
         }
 
-        esp_mqtt_client_publish(mqtt_client, topic, replay_payload, 0, 1, 0);
+        // Kẹp toàn bộ chỉ số theo giới hạn Sanitizer Backend để gói Replay không gây SENSOR_MALFUNCTION
+        float noise_avg  = app_clampf(rec.laeq_db, SANITIZER_NOISE_MIN_DB, SANITIZER_NOISE_AVG_MAX_DB);
+        float noise_peak = app_clampf(rec.spl_peak_db, noise_avg, SANITIZER_NOISE_PEAK_MAX_DB);
+
+        float pm25  = app_clampf(rec.pm25, SANITIZER_PM_MIN_UGM3, SANITIZER_PM_MAX_UGM3);
+        float pm1_0 = app_clampf(pm25 * 0.55f, SANITIZER_PM_MIN_UGM3, SANITIZER_PM_MAX_UGM3);
+        float pm4_0 = app_clampf(pm25 * 1.15f, SANITIZER_PM_MIN_UGM3, SANITIZER_PM_MAX_UGM3);
+        float pm10  = app_clampf(pm25 * 1.35f, SANITIZER_PM_MIN_UGM3, SANITIZER_PM_MAX_UGM3);
+
+        float temp = app_clampf(rec.temp, SANITIZER_TEMP_MIN_C, SANITIZER_TEMP_MAX_C);
+        float rh   = app_clampf(rec.rh, SANITIZER_RH_MIN_PCT, SANITIZER_RH_MAX_PCT);
+        float lux  = app_clampf(rec.lux, SANITIZER_LUX_MIN, SANITIZER_LUX_MAX);
+
+        uint16_t co2 = rec.co2_ppm;
+        if (co2 < SANITIZER_CO2_MIN_PPM) co2 = SANITIZER_CO2_MIN_PPM;
+        if (co2 > SANITIZER_CO2_MAX_PPM) co2 = SANITIZER_CO2_MAX_PPM;
+
+        snprintf(replay_payload, sizeof(replay_payload),
+                 "{\"hardware_id\":\"%s\",\"is_replay\":true,%s\"wifi_rssi\":-60,"
+                 "\"data\":{"
+                 "\"acoustics\":{\"noise\":%.1f,\"noise_avg\":%.1f,\"noise_peak\":%.1f},"
+                 "\"air_quality\":{\"pm1_0\":%.1f,\"pm2_5\":%.1f,\"pm4_0\":%.1f,\"pm10\":%.1f},"
+                 "\"environment\":{\"temperature\":%.1f,\"humidity\":%.1f,\"lux\":%.1f,\"co2\":%u}"
+                 "},"
+                 "\"ups\":{\"power_mode\":%u,\"battery_pct\":%u}}",
+                 hw_id, ts_part,
+                 noise_avg, noise_avg, noise_peak,
+                 pm1_0, pm25, pm4_0, pm10,
+                 temp, rh, lux, (unsigned int)co2,
+                 (unsigned int)rec.power_mode, (unsigned int)rec.battery_pct);
+
+        int msg_id = esp_mqtt_client_publish(mqtt_client, topic, replay_payload, 0, 1, 0);
+        if (msg_id < 0) {
+            // Broker vừa rớt hoặc hàng đợi MQTT đầy -> giữ nguyên offset/số lượng để lần sau gửi tiếp
+            ESP_LOGW(TAG, "Tam dung xa bu Replay do publish MQTT that bai (msg_id=%d)", msg_id);
+            break;
+        }
+
         s_read_offset++;
         if (s_cached_count > 0) s_cached_count--;
         sent_in_batch++;
@@ -194,8 +193,10 @@ void offline_storage_flush_batch(esp_mqtt_client_handle_t mqtt_client, const cha
 
     fclose(f);
 
-    ESP_LOGI(TAG, "📤 [REPLAY FLASH -> MQTT] Da xa bu %d ban ghi cu len Server (Con lai: %u ban ghi)",
-             sent_in_batch, (unsigned int)s_cached_count);
+    if (sent_in_batch > 0) {
+        ESP_LOGI(TAG, "📤 [REPLAY FLASH -> MQTT] Da xa bu %d ban ghi cu len Server (Con lai: %u ban ghi)",
+                 sent_in_batch, (unsigned int)s_cached_count);
+    }
 
     if (s_cached_count == 0) {
         unlink(OFFLINE_FILE_PATH);
