@@ -1,8 +1,11 @@
 #include "drv_i2c_sensors.h"
 #include "driver/i2c.h"
+#include "driver/gpio.h"
+#include "esp32s3/rom/ets_sys.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -11,11 +14,112 @@
  * @brief Thực thi Driver Bus I2C Master cho BH1750, SHT30, SCD40 và Màn hình OLED SH1106/SSD1306.
  */
 
+#define I2C_MUTEX_TIMEOUT_MS    100
+#define I2C_RECOVERY_THRESHOLD  3
+
 static const char *TAG = "DRV_I2C";
 static bool s_i2c_initialized = false;
 static bool s_oled_ready      = false;
 static uint8_t s_oled_addr    = 0x3C;
 static bool s_is_sh1106       = false; // Cờ nhận biết SH1106 (cần offset cột = 2)
+static SemaphoreHandle_t s_i2c_mutex = NULL;
+static uint8_t s_i2c_timeout_streak = 0;
+
+static bool i2c_lock(void) {
+    if (s_i2c_mutex == NULL) return false;
+    return (xSemaphoreTake(s_i2c_mutex, pdMS_TO_TICKS(I2C_MUTEX_TIMEOUT_MS)) == pdTRUE);
+}
+
+static void i2c_unlock(void) {
+    if (s_i2c_mutex != NULL) {
+        xSemaphoreGive(s_i2c_mutex);
+    }
+}
+
+static void i2c_init_sensors_unlocked(void) {
+    // Kích hoạt chế độ đo liên tục độ phân giải cao cho BH1750 (Lệnh 0x10)
+    uint8_t bh1750_cmd = 0x10;
+    i2c_master_write_to_device(I2C_MASTER_NUM, I2C_ADDR_BH1750, &bh1750_cmd, 1, pdMS_TO_TICKS(50));
+
+    // Kích hoạt chế độ đo định kỳ cho SCD40 (Lệnh 0x21B1)
+    uint8_t scd40_start_cmd[2] = {0x21, 0xB1};
+    i2c_master_write_to_device(I2C_MASTER_NUM, I2C_ADDR_SCD40, scd40_start_cmd, 2, pdMS_TO_TICKS(50));
+}
+
+static esp_err_t i2c_install_driver_unlocked(void) {
+    i2c_config_t conf = {
+        .mode = I2C_MODE_MASTER,
+        .sda_io_num = I2C_MASTER_SDA_IO,
+        .scl_io_num = I2C_MASTER_SCL_IO,
+        .sda_pullup_en = GPIO_PULLUP_ENABLE, // Bật trở kéo nội song song trở ngoại R5, R6 (4.7kΩ)
+        .scl_pullup_en = GPIO_PULLUP_ENABLE,
+        .master.clk_speed = I2C_MASTER_FREQ_HZ,
+        .clk_flags = 0
+    };
+
+    esp_err_t err = i2c_param_config(I2C_MASTER_NUM, &conf);
+    if (err != ESP_OK) return err;
+
+    return i2c_driver_install(I2C_MASTER_NUM, conf.mode, 0, 0, 0);
+}
+
+static void i2c_recover_bus_locked(void) {
+    ESP_LOGW(TAG, "I2C bus timeout lien tiep (%u lan) -> Thuc hien Bus Recovery (9 xung SCL)!",
+             s_i2c_timeout_streak);
+    s_i2c_timeout_streak = 0;
+
+    i2c_driver_delete(I2C_MASTER_NUM);
+
+    // Tạo 9 xung clock trên SCL để giải phóng slave đang giữ SDA mức thấp
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << I2C_MASTER_SCL_IO) | (1ULL << I2C_MASTER_SDA_IO),
+        .mode = GPIO_MODE_INPUT_OUTPUT_OD,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE
+    };
+    gpio_config(&io_conf);
+
+    gpio_set_level(I2C_MASTER_SDA_IO, 1);
+    gpio_set_level(I2C_MASTER_SCL_IO, 1);
+    ets_delay_us(5);
+
+    for (int i = 0; i < 9; i++) {
+        if (gpio_get_level(I2C_MASTER_SDA_IO) == 1) {
+            break;
+        }
+        gpio_set_level(I2C_MASTER_SCL_IO, 0);
+        ets_delay_us(5);
+        gpio_set_level(I2C_MASTER_SCL_IO, 1);
+        ets_delay_us(5);
+    }
+
+    // Tạo điều kiện STOP (SDA thấp -> SCL cao -> SDA cao)
+    gpio_set_level(I2C_MASTER_SDA_IO, 0);
+    ets_delay_us(5);
+    gpio_set_level(I2C_MASTER_SCL_IO, 1);
+    ets_delay_us(5);
+    gpio_set_level(I2C_MASTER_SDA_IO, 1);
+    ets_delay_us(5);
+
+    if (i2c_install_driver_unlocked() == ESP_OK) {
+        i2c_init_sensors_unlocked();
+        ESP_LOGI(TAG, "I2C Bus Recovery thanh cong!");
+    } else {
+        ESP_LOGE(TAG, "I2C Bus Recovery that bai khi cai dat lai driver!");
+    }
+}
+
+static void i2c_track_result_locked(esp_err_t err) {
+    if (err == ESP_OK) {
+        s_i2c_timeout_streak = 0;
+    } else if (err == ESP_ERR_TIMEOUT) {
+        s_i2c_timeout_streak++;
+        if (s_i2c_timeout_streak >= I2C_RECOVERY_THRESHOLD) {
+            i2c_recover_bus_locked();
+        }
+    }
+}
 
 // Bảng mã font ASCII 5x7 chuẩn
 static const uint8_t font5x7[][5] = {
@@ -185,48 +289,50 @@ static uint8_t sensirion_crc8(const uint8_t *data, int len) {
 // =============================================================================
 // 1. KHỞI TẠO BUS I2C MASTER (SDA = GPIO 8, SCL = GPIO 9)
 // =============================================================================
+static bool i2c_probe_device_unlocked(uint8_t addr_7bit) {
+    if (!s_i2c_initialized) return false;
+    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
+    i2c_master_start(cmd);
+    i2c_master_write_byte(cmd, (addr_7bit << 1) | I2C_MASTER_WRITE, true);
+    i2c_master_stop(cmd);
+    esp_err_t ret = i2c_master_cmd_begin(I2C_MASTER_NUM, cmd, pdMS_TO_TICKS(25));
+    i2c_cmd_link_delete(cmd);
+    return (ret == ESP_OK);
+}
+
 esp_err_t drv_i2c_bus_init(void) {
     if (s_i2c_initialized) {
         return ESP_OK;
     }
 
-    i2c_config_t conf = {
-        .mode = I2C_MODE_MASTER,
-        .sda_io_num = I2C_MASTER_SDA_IO,
-        .scl_io_num = I2C_MASTER_SCL_IO,
-        .sda_pullup_en = GPIO_PULLUP_ENABLE, // Bật trở kéo nội song song trở ngoại R5, R6 (4.7kΩ)
-        .scl_pullup_en = GPIO_PULLUP_ENABLE,
-        .master.clk_speed = I2C_MASTER_FREQ_HZ,
-        .clk_flags = 0
-    };
+    if (s_i2c_mutex == NULL) {
+        s_i2c_mutex = xSemaphoreCreateMutex();
+        if (s_i2c_mutex == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
 
-    esp_err_t err = i2c_param_config(I2C_MASTER_NUM, &conf);
-    if (err != ESP_OK) return err;
-
-    err = i2c_driver_install(I2C_MASTER_NUM, conf.mode, 0, 0, 0);
+    esp_err_t err = i2c_install_driver_unlocked();
     if (err != ESP_OK) return err;
 
     s_i2c_initialized = true;
     ESP_LOGI(TAG, "Da khoi tao I2C Master Bus: SDA=GPIO%d, SCL=GPIO%d, Toc do=%d Hz",
              I2C_MASTER_SDA_IO, I2C_MASTER_SCL_IO, I2C_MASTER_FREQ_HZ);
 
-    // Kích hoạt chế độ đo liên tục độ phân giải cao cho BH1750 (Lệnh 0x10)
-    uint8_t bh1750_cmd = 0x10;
-    i2c_master_write_to_device(I2C_MASTER_NUM, I2C_ADDR_BH1750, &bh1750_cmd, 1, pdMS_TO_TICKS(50));
+    if (i2c_lock()) {
+        i2c_init_sensors_unlocked();
 
-    // Kích hoạt chế độ đo định kỳ cho SCD40 (Lệnh 0x21B1)
-    uint8_t scd40_start_cmd[2] = {0x21, 0xB1};
-    i2c_master_write_to_device(I2C_MASTER_NUM, I2C_ADDR_SCD40, scd40_start_cmd, 2, pdMS_TO_TICKS(50));
-
-    // Khởi tạo OLED tại 0x3C (hoặc 0x3D)
-    if (drv_i2c_probe_device(I2C_ADDR_OLED_DEFAULT)) {
-        oled_init_hardware(I2C_ADDR_OLED_DEFAULT);
-    } else if (drv_i2c_probe_device(I2C_ADDR_OLED_ALT)) {
-        oled_init_hardware(I2C_ADDR_OLED_ALT);
-    } else {
-        s_oled_ready = false;
-        ESP_LOGW(TAG, "Chua phat hien OLED tai 0x3C hoac 0x3D tren SDA=GPIO%d, SCL=GPIO%d",
-                 I2C_MASTER_SDA_IO, I2C_MASTER_SCL_IO);
+        // Khởi tạo OLED tại 0x3C (hoặc 0x3D)
+        if (i2c_probe_device_unlocked(I2C_ADDR_OLED_DEFAULT)) {
+            oled_init_hardware(I2C_ADDR_OLED_DEFAULT);
+        } else if (i2c_probe_device_unlocked(I2C_ADDR_OLED_ALT)) {
+            oled_init_hardware(I2C_ADDR_OLED_ALT);
+        } else {
+            s_oled_ready = false;
+            ESP_LOGW(TAG, "Chua phat hien OLED tai 0x3C hoac 0x3D tren SDA=GPIO%d, SCL=GPIO%d",
+                     I2C_MASTER_SDA_IO, I2C_MASTER_SCL_IO);
+        }
+        i2c_unlock();
     }
 
     return ESP_OK;
@@ -234,12 +340,17 @@ esp_err_t drv_i2c_bus_init(void) {
 
 // Quét toàn bộ 127 địa chỉ I2C trên bus
 void drv_i2c_scan_bus(void) {
+    if (!i2c_lock()) {
+        ESP_LOGW(TAG, "Khong lay duoc I2C mutex khi scan bus");
+        return;
+    }
+
     ESP_LOGI(TAG, "==================================================");
     ESP_LOGI(TAG, "  QUET TOAN BO I2C BUS (SDA=GPIO%d, SCL=GPIO%d)", I2C_MASTER_SDA_IO, I2C_MASTER_SCL_IO);
     ESP_LOGI(TAG, "==================================================");
     int count = 0;
     for (uint8_t a = 1; a < 127; a++) {
-        if (drv_i2c_probe_device(a)) {
+        if (i2c_probe_device_unlocked(a)) {
             const char *dev_name = "Ngoai vi I2C";
             if (a == I2C_ADDR_BH1750) dev_name = "BH1750 (Anh sang)";
             else if (a == I2C_ADDR_SHT30) dev_name = "SHT30 (Nhiet/Am)";
@@ -256,18 +367,16 @@ void drv_i2c_scan_bus(void) {
         ESP_LOGI(TAG, ">>> [I2C SCAN] Tong cong tim thay %d thiet bi hoat dong tot!", count);
     }
     ESP_LOGI(TAG, "==================================================");
+    i2c_unlock();
 }
 
 // Kiểm tra ACK thiết bị I2C (Plug-and-Play)
 bool drv_i2c_probe_device(uint8_t addr_7bit) {
     if (!s_i2c_initialized) return false;
-    i2c_cmd_handle_t cmd = i2c_cmd_link_create();
-    i2c_master_start(cmd);
-    i2c_master_write_byte(cmd, (addr_7bit << 1) | I2C_MASTER_WRITE, true);
-    i2c_master_stop(cmd);
-    esp_err_t ret = i2c_master_cmd_begin(I2C_MASTER_NUM, cmd, pdMS_TO_TICKS(25));
-    i2c_cmd_link_delete(cmd);
-    return (ret == ESP_OK);
+    if (!i2c_lock()) return false;
+    bool found = i2c_probe_device_unlocked(addr_7bit);
+    i2c_unlock();
+    return found;
 }
 
 // =============================================================================
@@ -275,8 +384,13 @@ bool drv_i2c_probe_device(uint8_t addr_7bit) {
 // =============================================================================
 esp_err_t drv_bh1750_read_lux(float *lux_out) {
     if (!lux_out) return ESP_ERR_INVALID_ARG;
+    if (!i2c_lock()) return ESP_ERR_TIMEOUT;
+
     uint8_t raw[2] = {0};
     esp_err_t err = i2c_master_read_from_device(I2C_MASTER_NUM, I2C_ADDR_BH1750, raw, 2, pdMS_TO_TICKS(50));
+    i2c_track_result_locked(err);
+    i2c_unlock();
+
     if (err != ESP_OK) {
         return err;
     }
@@ -290,16 +404,25 @@ esp_err_t drv_bh1750_read_lux(float *lux_out) {
 // 3. DRIVER CẢM BIẾN NHIỆT ĐỘ & ĐỘ ẨM SHT30 / SHT31 (0x44)
 // =============================================================================
 esp_err_t drv_sht30_read_temp_rh(float *temp_out, float *rh_out) {
+    if (!i2c_lock()) return ESP_ERR_TIMEOUT;
+
     // Lệnh Single-Shot Measurement, High Repeatability (0x2400)
     uint8_t cmd[2] = {0x24, 0x00};
     esp_err_t err = i2c_master_write_to_device(I2C_MASTER_NUM, I2C_ADDR_SHT30, cmd, 2, pdMS_TO_TICKS(50));
-    if (err != ESP_OK) return err;
+    if (err != ESP_OK) {
+        i2c_track_result_locked(err);
+        i2c_unlock();
+        return err;
+    }
 
     // Đợi 15ms cho chuyển đổi ADC nội
     vTaskDelay(pdMS_TO_TICKS(15));
 
     uint8_t buf[6] = {0};
     err = i2c_master_read_from_device(I2C_MASTER_NUM, I2C_ADDR_SHT30, buf, 6, pdMS_TO_TICKS(50));
+    i2c_track_result_locked(err);
+    i2c_unlock();
+
     if (err != ESP_OK) return err;
 
     // Kiểm tra CRC-8 Sensirion
@@ -320,22 +443,35 @@ esp_err_t drv_sht30_read_temp_rh(float *temp_out, float *rh_out) {
 }
 
 esp_err_t drv_sht30_set_heater(bool enable) {
+    if (!i2c_lock()) return ESP_ERR_TIMEOUT;
     uint8_t cmd[2] = {0x30, enable ? 0x6D : 0x66};
-    return i2c_master_write_to_device(I2C_MASTER_NUM, I2C_ADDR_SHT30, cmd, 2, pdMS_TO_TICKS(50));
+    esp_err_t err = i2c_master_write_to_device(I2C_MASTER_NUM, I2C_ADDR_SHT30, cmd, 2, pdMS_TO_TICKS(50));
+    i2c_track_result_locked(err);
+    i2c_unlock();
+    return err;
 }
 
 // =============================================================================
 // 4. DRIVER CẢM BIẾN CO2 QUANG ÂM SCD40 (0x62)
 // =============================================================================
 esp_err_t drv_scd40_read_measurement(uint16_t *co2_out, float *temp_out, float *rh_out) {
+    if (!i2c_lock()) return ESP_ERR_TIMEOUT;
+
     uint8_t cmd[2] = {0xEC, 0x05}; // Lệnh Read Measurement
     esp_err_t err = i2c_master_write_to_device(I2C_MASTER_NUM, I2C_ADDR_SCD40, cmd, 2, pdMS_TO_TICKS(50));
-    if (err != ESP_OK) return err;
+    if (err != ESP_OK) {
+        i2c_track_result_locked(err);
+        i2c_unlock();
+        return err;
+    }
 
     vTaskDelay(pdMS_TO_TICKS(3));
 
     uint8_t buf[9] = {0};
     err = i2c_master_read_from_device(I2C_MASTER_NUM, I2C_ADDR_SCD40, buf, 9, pdMS_TO_TICKS(50));
+    i2c_track_result_locked(err);
+    i2c_unlock();
+
     if (err != ESP_OK) return err;
 
     if (sensirion_crc8(&buf[0], 2) != buf[2]) {
@@ -386,13 +522,14 @@ void drv_oled_update(const sensor_data_t *data) {
     // Dòng 4: Nhiệt độ, Độ ẩm & Lux
     snprintf(line4, sizeof(line4), "%.1fC %.0f%% %.0fLux", data->temp, data->rh, data->lux);
 
-    if (s_oled_ready) {
+    if (s_oled_ready && i2c_lock()) {
         oled_clear();
         oled_draw_string(2, 0, line1);
         oled_draw_string(2, 2, line2);
         oled_draw_string(2, 4, line3);
         oled_draw_string(2, 6, line4);
         oled_flush();
+        i2c_unlock();
     }
 }
 

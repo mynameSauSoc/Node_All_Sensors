@@ -8,6 +8,7 @@
 #include "drv_adc_sensors.h"
 #include "esp_random.h"
 #include "esp_timer.h"
+#include "esp_log.h"
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
@@ -84,6 +85,9 @@ bool mock_sensor_update_multirate(sensor_data_t *data, uint32_t tick_sec) {
     const node_runtime_cfg_t *cfg = ota_remote_cfg_get();
     uint16_t mask = (cfg != NULL) ? cfg->sensor_mask : ROLE_MASK_ALL_SENSORS;
     bool is_mock  = (cfg != NULL) ? (cfg->use_mock_mode != 0) : (USE_MOCK_SENSOR_MODE != 0);
+#if ENABLE_PERF_PROFILING
+    int64_t t_lux_us = 0, t_oled_us = 0, t_scd_us = 0, t_sht_us = 0, t_pm_us = 0;
+#endif
 
     // -------------------------------------------------------------------------
     // 1. NHÓM ĐO TỨC THỜI (MỖI 1 GIÂY): Âm thanh I2S INMP441 & LED 2 tầng
@@ -124,19 +128,31 @@ bool mock_sensor_update_multirate(sensor_data_t *data, uint32_t tick_sec) {
     if (tick_sec % LUX_SAMPLE_PERIOD_SEC == 0) {
         if (mask & SENSOR_MASK_BH1750) {
             if (!is_mock) {
+#if ENABLE_PERF_PROFILING
+                int64_t t0 = esp_timer_get_time();
+#endif
                 float read_lux = 0.0f;
                 if (drv_bh1750_read_lux(&read_lux) == ESP_OK) {
                     data->lux = app_clampf(read_lux, SANITIZER_LUX_MIN, SANITIZER_LUX_MAX);
                 }
+#if ENABLE_PERF_PROFILING
+                t_lux_us = esp_timer_get_time() - t0;
+#endif
             } else {
                 data->lux = app_clampf(roundf(random_gaussian(465.0f, 8.0f)),
                                        SANITIZER_LUX_MIN, SANITIZER_LUX_MAX);
             }
         }
-    }
 
-    if (mask & SENSOR_MASK_OLED) {
-        drv_oled_update(data);
+        if (mask & SENSOR_MASK_OLED) {
+#if ENABLE_PERF_PROFILING
+            int64_t t0 = esp_timer_get_time();
+#endif
+            drv_oled_update(data);
+#if ENABLE_PERF_PROFILING
+            t_oled_us = esp_timer_get_time() - t0;
+#endif
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -145,6 +161,9 @@ bool mock_sensor_update_multirate(sensor_data_t *data, uint32_t tick_sec) {
     if (tick_sec % ENV_GAS_SAMPLE_PERIOD_SEC == 0) {
         if (mask & SENSOR_MASK_SCD40) {
             if (!is_mock) {
+#if ENABLE_PERF_PROFILING
+                int64_t t0 = esp_timer_get_time();
+#endif
                 uint16_t read_co2 = 0;
                 float scd_t = 0.0f, scd_rh = 0.0f;
                 if (drv_scd40_read_measurement(&read_co2, &scd_t, &scd_rh) == ESP_OK && read_co2 > 0) {
@@ -154,6 +173,9 @@ bool mock_sensor_update_multirate(sensor_data_t *data, uint32_t tick_sec) {
                         data->rh   = app_clampf(scd_rh, SANITIZER_RH_MIN_PCT, SANITIZER_RH_MAX_PCT);
                     }
                 }
+#if ENABLE_PERF_PROFILING
+                t_scd_us = esp_timer_get_time() - t0;
+#endif
             } else {
                 float sim_co2 = app_clampf(random_gaussian(580.0f, 15.0f),
                                            (float)SANITIZER_CO2_MIN_PPM, (float)SANITIZER_CO2_MAX_PPM);
@@ -163,12 +185,18 @@ bool mock_sensor_update_multirate(sensor_data_t *data, uint32_t tick_sec) {
 
         if (mask & SENSOR_MASK_SHT30) {
             if (!is_mock) {
+#if ENABLE_PERF_PROFILING
+                int64_t t0 = esp_timer_get_time();
+#endif
                 float t = 0.0f, rh = 0.0f;
                 if (drv_sht30_read_temp_rh(&t, &rh) == ESP_OK) {
                     data->temp = app_clampf(t, SANITIZER_TEMP_MIN_C, SANITIZER_TEMP_MAX_C);
                     data->rh   = app_clampf(rh, SANITIZER_RH_MIN_PCT, SANITIZER_RH_MAX_PCT);
                     drv_sht30_set_heater(rh > 90.0f);
                 }
+#if ENABLE_PERF_PROFILING
+                t_sht_us = esp_timer_get_time() - t0;
+#endif
             } else {
                 float t_sim = 24.8f + 0.4f * sinf((float)tick_sec * 0.02f) + random_range(-0.1f, 0.1f);
                 float rh_sim = 53.5f + 1.2f * cosf((float)tick_sec * 0.015f) + random_range(-0.3f, 0.3f);
@@ -201,7 +229,13 @@ bool mock_sensor_update_multirate(sensor_data_t *data, uint32_t tick_sec) {
     if (tick_sec % PM25_SAMPLE_PERIOD_SEC == 0) {
         if (mask & SENSOR_MASK_PM25) {
             if (!is_mock) {
+#if ENABLE_PERF_PROFILING
+                int64_t t0 = esp_timer_get_time();
+#endif
                 drv_dust_read_all_fractions(&data->pm1_0, &data->pm25, &data->pm4_0, &data->pm10);
+#if ENABLE_PERF_PROFILING
+                t_pm_us = esp_timer_get_time() - t0;
+#endif
             } else {
                 float sim_pm25 = app_clampf(random_gaussian(13.2f, 1.5f),
                                             SANITIZER_PM_MIN_UGM3, SANITIZER_PM_MAX_UGM3);
@@ -213,6 +247,14 @@ bool mock_sensor_update_multirate(sensor_data_t *data, uint32_t tick_sec) {
         }
     }
 
+#if ENABLE_PERF_PROFILING
+    if (tick_sec % PERF_LOG_PERIOD_SEC == 0) {
+        ESP_LOGI("PERF_SNS", "lux=%lldus oled=%lldus scd40=%lldus sht30=%lldus pm25=%lldus",
+                 (long long)t_lux_us, (long long)t_oled_us,
+                 (long long)t_scd_us, (long long)t_sht_us, (long long)t_pm_us);
+    }
+#endif
+
     // -------------------------------------------------------------------------
     // 5. KIỂM TRA NGƯỠNG CẢNH BÁO TẠI BIÊN (CHỐNG DỘI SPAM MQTT)
     // -------------------------------------------------------------------------
@@ -223,7 +265,7 @@ bool mock_sensor_update_multirate(sensor_data_t *data, uint32_t tick_sec) {
                          ((mask & (SENSOR_MASK_SHT30 | SENSOR_MASK_SCD40)) && data->rh > RH_LIMIT_ALERT_PERCENT) ||
                          ((mask & SENSOR_MASK_PM25) && data->pm25 > PM25_LIMIT_ALERT_UGM3));
 
-    const char *node_id = (cfg != NULL) ? cfg->node_id : DEFAULT_HARDWARE_ID;
+    const char *node_id = (cfg != NULL && strlen(cfg->node_id) > 0) ? cfg->node_id : "ESP32_S3_NODE";
 
     if (is_red_state) {
         data->alert_flag = 1;

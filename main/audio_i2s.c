@@ -179,6 +179,11 @@ static void audio_dsp_task(void *pvParameters) {
     float sec_peak_abs = 0.0f;
     uint32_t frame_counter = 0;
     int64_t last_beep_us = 0;
+#if ENABLE_PERF_PROFILING
+    int64_t perf_dsp_sum_us = 0;
+    int64_t perf_dsp_max_us = 0;
+    uint32_t perf_frames = 0;
+#endif
 
     ESP_LOGI(TAG, "Audio DSP Task bat dau tren Core %d (IEC 61672-1 A-weighting + LAeq 1s)", xPortGetCoreID());
 
@@ -198,12 +203,11 @@ static void audio_dsp_task(void *pvParameters) {
         }
 
         int samples = (int)(bytes_read / sizeof(int32_t));
+#if ENABLE_PERF_PROFILING
+        int64_t frame_t0_us = esp_timer_get_time();
+#endif
         double frame_energy_sum = 0.0;
         float frame_peak_abs = 0.0f;
-
-        if (s_audio_mutex != NULL) {
-            xSemaphoreTake(s_audio_mutex, pdMS_TO_TICKS(5));
-        }
 
         for (int i = 0; i < samples; i++) {
             // Dữ liệu 24-bit của INMP441 nằm ở 24 bit cao của khung 32-bit
@@ -217,10 +221,13 @@ static void audio_dsp_task(void *pvParameters) {
 #if ENABLE_TIER2_AUDIO_EVENT
             // Lưu PCM16 vào Ring Buffer 2 giây cho Tầng 2
             float pcm_scaled = clamp_f(clean * 32767.0f, -32768.0f, 32767.0f);
-            s_audio_ring[s_ring_head] = (int16_t)pcm_scaled;
-            s_ring_head = (s_ring_head + 1U) % AUDIO_RING_BUFFER_SAMPLES;
-            if (s_ring_filled < AUDIO_RING_BUFFER_SAMPLES) {
-                s_ring_filled++;
+            if (s_audio_mutex != NULL && xSemaphoreTake(s_audio_mutex, pdMS_TO_TICKS(2)) == pdTRUE) {
+                s_audio_ring[s_ring_head] = (int16_t)pcm_scaled;
+                s_ring_head = (s_ring_head + 1U) % AUDIO_RING_BUFFER_SAMPLES;
+                if (s_ring_filled < AUDIO_RING_BUFFER_SAMPLES) {
+                    s_ring_filled++;
+                }
+                xSemaphoreGive(s_audio_mutex);
             }
 #endif
 
@@ -240,7 +247,6 @@ static void audio_dsp_task(void *pvParameters) {
         inst_db = clamp_f(inst_db, 30.0f, 110.0f);
         frame_peak_db = clamp_f(frame_peak_db, inst_db, 130.0f);
 
-        s_snap_inst_db = inst_db;
         if (frame_peak_abs > sec_peak_abs) {
             sec_peak_abs = frame_peak_abs;
         }
@@ -248,34 +254,65 @@ static void audio_dsp_task(void *pvParameters) {
         sec_sample_count += (uint32_t)samples;
         frame_counter++;
 
+        bool have_1s_update = false;
+        float laeq_1s = 30.0f;
+        float peak_1s = 30.0f;
+        bool tier2_flag = false;
+
         if (frame_counter >= AUDIO_LAEQ_WINDOW_FRAMES && sec_sample_count > 0) {
             double sec_mean_sq = sec_energy_sum / (double)sec_sample_count;
-            float laeq_1s = (sec_mean_sq > 1e-12) ? (10.0f * log10f((float)sec_mean_sq) + 120.0f) : 30.0f;
-            float peak_1s = (sec_peak_abs > 1e-6f) ? (20.0f * log10f(sec_peak_abs) + 120.0f) : 30.0f;
+            laeq_1s = (sec_mean_sq > 1e-12) ? (10.0f * log10f((float)sec_mean_sq) + 120.0f) : 30.0f;
+            peak_1s = (sec_peak_abs > 1e-6f) ? (20.0f * log10f(sec_peak_abs) + 120.0f) : 30.0f;
 
             laeq_1s = clamp_f(laeq_1s, 30.0f, 110.0f);
             peak_1s = clamp_f(peak_1s, laeq_1s, 130.0f);
-
-            s_snap_laeq_db = laeq_1s;
-            s_snap_peak_db = peak_1s;
-            s_snap_tier2_flag = (ENABLE_TIER2_AUDIO_EVENT != 0) &&
-                                ((laeq_1s >= AUDIO_TIER2_TRIGGER_DB) || (peak_1s >= AUDIO_TIER2_PEAK_TRIGGER_DB));
-
-            // Cập nhật mức 1s và xung đỉnh tức thời vào máy trạng thái led_alert_task (không ghi GPIO trực tiếp ở đây)
-            led_alert_update_level(laeq_1s, peak_1s, NULL);
+            tier2_flag = (ENABLE_TIER2_AUDIO_EVENT != 0) &&
+                         ((laeq_1s >= AUDIO_TIER2_TRIGGER_DB) || (peak_1s >= AUDIO_TIER2_PEAK_TRIGGER_DB));
+            have_1s_update = true;
 
             sec_energy_sum = 0.0;
             sec_sample_count = 0;
             sec_peak_abs = 0.0f;
             frame_counter = 0;
-        } else if (frame_peak_db >= NOISE_PEAK_INSTANT_DB) {
-            // Xung đỉnh lớn đột ngột -> báo ngay cho led_alert_task trong < 20ms
-            led_alert_update_level(s_snap_laeq_db, frame_peak_db, NULL);
         }
 
-        if (s_audio_mutex != NULL) {
+        // Chỉ giữ s_audio_mutex trong thời gian cực ngắn để cập nhật snapshot dùng chung
+        float snap_laeq_for_peak = s_snap_laeq_db;
+        if (s_audio_mutex != NULL && xSemaphoreTake(s_audio_mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+            s_snap_inst_db = inst_db;
+            if (have_1s_update) {
+                s_snap_laeq_db = laeq_1s;
+                s_snap_peak_db = peak_1s;
+                s_snap_tier2_flag = tier2_flag;
+            }
+            snap_laeq_for_peak = s_snap_laeq_db;
             xSemaphoreGive(s_audio_mutex);
         }
+
+        // Gọi led_alert_update_level() SAU KHI đã nhả s_audio_mutex để tránh khóa chéo
+        if (have_1s_update) {
+            led_alert_update_level(laeq_1s, peak_1s, NULL);
+        } else if (frame_peak_db >= NOISE_PEAK_INSTANT_DB) {
+            // Xung đỉnh lớn đột ngột -> báo ngay cho led_alert_task trong < 20ms
+            led_alert_update_level(snap_laeq_for_peak, frame_peak_db, NULL);
+        }
+#if ENABLE_PERF_PROFILING
+        int64_t dsp_us = esp_timer_get_time() - frame_t0_us;
+        perf_dsp_sum_us += dsp_us;
+        if (dsp_us > perf_dsp_max_us) {
+            perf_dsp_max_us = dsp_us;
+        }
+        perf_frames++;
+        if (perf_frames >= (uint32_t)(PERF_LOG_PERIOD_SEC * AUDIO_LAEQ_WINDOW_FRAMES)) {
+            ESP_LOGI(TAG, "[PERF][audio_dsp_task] avg_frame=%lldus max_frame=%lldus | HWM=%uB",
+                     (long long)(perf_dsp_sum_us / (int64_t)perf_frames),
+                     (long long)perf_dsp_max_us,
+                     (unsigned int)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
+            perf_dsp_sum_us = 0;
+            perf_dsp_max_us = 0;
+            perf_frames = 0;
+        }
+#endif
         (void)last_beep_us;
     }
 }
@@ -293,14 +330,12 @@ void audio_i2s_start_dsp_task(void) {
 }
 
 void audio_i2s_get_snapshot(float *laeq_out, float *spl_peak_out, float *inst_out, bool *anomaly_out) {
-    if (s_audio_mutex != NULL) {
-        xSemaphoreTake(s_audio_mutex, pdMS_TO_TICKS(20));
-    }
+    bool locked = (s_audio_mutex != NULL && xSemaphoreTake(s_audio_mutex, pdMS_TO_TICKS(20)) == pdTRUE);
     if (laeq_out) *laeq_out = s_snap_laeq_db;
     if (spl_peak_out) *spl_peak_out = s_snap_peak_db;
     if (inst_out) *inst_out = s_snap_inst_db;
     if (anomaly_out) *anomaly_out = s_snap_tier2_flag;
-    if (s_audio_mutex != NULL) {
+    if (locked) {
         xSemaphoreGive(s_audio_mutex);
     }
 }

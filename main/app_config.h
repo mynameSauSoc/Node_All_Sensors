@@ -37,6 +37,12 @@
 #define USE_MOCK_SENSOR_MODE        0
 
 /**
+ * @brief Bật/tắt công cụ đo hiệu năng & giám sát Stack/Heap (Phase 3 Profiling).
+ */
+#define ENABLE_PERF_PROFILING       1
+#define PERF_LOG_PERIOD_SEC         30
+
+/**
  * @brief Tạm tắt xử lý AI âm thanh Tầng 2 (gửi audio-event / Ring Buffer 2s)
  *        - 0: Chạy Tầng 1 tại biên (LAeq, Peak, LED, Loa), tiết kiệm 64 KB SRAM.
  *        - 1: Bật gửi đặc trưng sự kiện âm thanh lên topic audio-event.
@@ -46,10 +52,15 @@
 // Vai trò trạm mặc định (1: Bàn đọc | 2: Cột | 3: Kệ sách | 4: Node All Sensors)
 #define NODE_ROLE_CURRENT           4
 
-// Định danh mặc định (Khớp với CSDL Spring Boot & Mosquitto ACL %u)
+// Định danh mặc định: Đặt "Node_All_Sensors" để khớp sẵn với tài khoản Mosquitto & Backend.
+// Nếu muốn mạch tự sinh mã theo địa chỉ Factory MAC (vd: ESP32_S3_4A8F1C), chỉ cần nhập "AUTO"
+// trên trang Web Portal (http://192.168.4.1) hoặc lệnh MQTT config (vẫn dùng mqtt_user = Node_All_Sensors để thông thẳng vào Backend).
+#ifdef SECRET_HARDWARE_ID
+#define DEFAULT_HARDWARE_ID         SECRET_HARDWARE_ID
+#else
 #define DEFAULT_HARDWARE_ID         "Node_All_Sensors"
-#define DEFAULT_ROOM_ID             "ROOM_101"
-#define FIRMWARE_VERSION            "1.2.2"
+#endif
+#define FIRMWARE_VERSION            "1.2.4"
 
 // =============================================================================
 // 2. CẤU HÌNH MẠNG WI-FI, PORTAL CÀI ĐẶT & MQTT BROKER (KHÔNG HARDCODE SECRET THẬT)
@@ -156,6 +167,15 @@
 #define SHARP_LED_Trigger_PIN       10
 #define ADC_CH_SHARP_PM25           2   // ADC1_CHANNEL_2 (GPIO 3)
 #define SHARP_DIVIDER_FACTOR        1.5f
+
+/**
+ * @brief Bật/tắt đọc 4 kênh ADC1_CH3..CH6 (Gas SO2/NO2/VOC & Pin UPS).
+ *        CẢNH BÁO PHẦN CỨNG: Trên ESP32-S3, ADC1_CH3..CH6 tương ứng GPIO 4..7,
+ *        đang trùng với I2S0 (GPIO 4, 5, 6 - INMP441) và I2S1 (GPIO 7 - MAX98357A).
+ *        Mặc định = 0 để tránh xung đột phần cứng I2S; khi gắn Gas/UPS cần dùng
+ *        ADC I2C rời (vd: ADS1115) hoặc chuyển chân vật lý trên PCB.
+ */
+#define ENABLE_CONFLICTING_ADC1_GAS_UPS 0
 
 #define ADC_CH_GAS_SO2              3
 #define ADC_CH_GAS_NO2              4

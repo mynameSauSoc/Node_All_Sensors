@@ -1,4 +1,6 @@
 #include "drv_adc_sensors.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "driver/gpio.h"
 #include "driver/adc.h"
 #include "esp_adc_cal.h"
@@ -26,6 +28,7 @@
 static const char *TAG = "DRV_ADC";
 static bool s_adc_initialized = false;
 static esp_adc_cal_characteristics_t s_adc_chars;
+static portMUX_TYPE s_sharp_spinlock = portMUX_INITIALIZER_UNLOCKED;
 
 esp_err_t drv_adc_sensors_init(void) {
     if (s_adc_initialized) {
@@ -47,10 +50,14 @@ esp_err_t drv_adc_sensors_init(void) {
     // 2. Cấu hình ADC1 ESP32-S3 (Độ phân giải 12-bit: 0 - 4095; Suy hao 11dB: đo tuyến tính 0 - 3100 mV)
     adc1_config_width(ADC_WIDTH_BIT_12);
     adc1_config_channel_atten((adc1_channel_t)ADC_CH_SHARP_PM25, ADC_ATTEN_DB_12);
+#if ENABLE_CONFLICTING_ADC1_GAS_UPS
     adc1_config_channel_atten((adc1_channel_t)ADC_CH_GAS_SO2,    ADC_ATTEN_DB_12);
     adc1_config_channel_atten((adc1_channel_t)ADC_CH_GAS_NO2,    ADC_ATTEN_DB_12);
     adc1_config_channel_atten((adc1_channel_t)ADC_CH_GAS_VOC,    ADC_ATTEN_DB_12);
     adc1_config_channel_atten((adc1_channel_t)ADC_CH_UPS_BATTERY, ADC_ATTEN_DB_12);
+#else
+    ESP_LOGW(TAG, "Bo qua cau hinh ADC1_CH3..CH6 (Gas/UPS) de tranh xung dot GPIO 4-7 voi I2S0/I2S1");
+#endif
 
     // 3. Khởi tạo hiệu chuẩn ADC Cal (eFuse Vref nội)
     esp_adc_cal_characterize(ADC_UNIT_1, ADC_ATTEN_DB_12, ADC_WIDTH_BIT_12, 1100, &s_adc_chars);
@@ -65,6 +72,9 @@ float drv_sharp_gp2y10_read_pm25(void) {
     if (!s_adc_initialized) {
         drv_adc_sensors_init();
     }
+
+    // Bảo vệ cửa sổ xung 320us khỏi bị task ưu tiên cao hơn (audio_dsp_task) preempt giữa 280us
+    portENTER_CRITICAL(&s_sharp_spinlock);
 
     // Bước 1: Kéo chân GPIO 10 lên mức CAO (1) để kích BJT SS8050 dẫn bão hòa, BẬT đèn phát LED hồng ngoại
     gpio_set_level(SHARP_LED_Trigger_PIN, 1);
@@ -85,6 +95,8 @@ float drv_sharp_gp2y10_read_pm25(void) {
 
     // Bước 5: Kéo chân GPIO 10 xuống mức THẤP (0) để ngắt BJT SS8050, TẮT đèn LED hồng ngoại
     gpio_set_level(SHARP_LED_Trigger_PIN, 0);
+
+    portEXIT_CRITICAL(&s_sharp_spinlock);
 
     // Bước 6: Chuyển đổi giá trị ADC raw sang điện áp tại chân GPIO 3 (V_ADC)
     uint32_t voltage_mv = esp_adc_cal_raw_to_voltage(adc_raw, &s_adc_chars);
@@ -121,6 +133,7 @@ void drv_dust_read_all_fractions(float *pm1_0, float *pm2_5, float *pm4_0, float
 
 // Đọc nồng độ khí độc SO2, NO2, VOCs từ các kênh ADC qua mạch tiền khuếch đại AFE
 void drv_gas_sensors_read(float *so2_ppb, float *no2_ppb, float *voc_ppb) {
+#if ENABLE_CONFLICTING_ADC1_GAS_UPS
     int raw_so2 = adc1_get_raw((adc1_channel_t)ADC_CH_GAS_SO2);
     int raw_no2 = adc1_get_raw((adc1_channel_t)ADC_CH_GAS_NO2);
     int raw_voc = adc1_get_raw((adc1_channel_t)ADC_CH_GAS_VOC);
@@ -129,10 +142,17 @@ void drv_gas_sensors_read(float *so2_ppb, float *no2_ppb, float *voc_ppb) {
     if (so2_ppb) *so2_ppb = ((float)raw_so2 / 4095.0f) * 20.0f;
     if (no2_ppb) *no2_ppb = ((float)raw_no2 / 4095.0f) * 20.0f;
     if (voc_ppb) *voc_ppb = ((float)raw_voc / 4095.0f) * 500.0f;
+#else
+    // Vô hiệu hóa đọc ADC1_CH3..CH5 (GPIO 4..6) để không xung đột với I2S0 INMP441
+    if (so2_ppb) *so2_ppb = 0.0f;
+    if (no2_ppb) *no2_ppb = 0.0f;
+    if (voc_ppb) *voc_ppb = 0.0f;
+#endif
 }
 
 // Đọc điện áp Pin dự phòng UPS (ADC1_CH6 qua cầu phân áp 1/2)
 void drv_ups_power_read(int *power_mode, int *battery_pct) {
+#if ENABLE_CONFLICTING_ADC1_GAS_UPS
     int raw_bat = adc1_get_raw((adc1_channel_t)ADC_CH_UPS_BATTERY);
     uint32_t mv = esp_adc_cal_raw_to_voltage(raw_bat, &s_adc_chars);
     float v_adc = (float)mv / 1000.0f;
@@ -148,4 +168,9 @@ void drv_ups_power_read(int *power_mode, int *battery_pct) {
     if (battery_pct) *battery_pct = pct;
     // Nếu điện áp > 4.10V thì mạch đang được cắm sạc điện lưới AC
     if (power_mode)  *power_mode  = (v_bat >= 4.10f) ? 1 : 0;
+#else
+    // Vô hiệu hóa đọc ADC1_CH6 (GPIO 7) để không xung đột với I2S1 MAX98357A
+    if (battery_pct) *battery_pct = 100;
+    if (power_mode)  *power_mode  = 1;
+#endif
 }

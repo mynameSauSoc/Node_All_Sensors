@@ -49,6 +49,7 @@ Chi tiết kiến trúc, sơ đồ nhiệm vụ 2 nhân và hướng dẫn mở 
 | Thành phần | Đường dẫn | Vai trò |
 |---|---|---|
 | **Tài liệu sửa Backend cho Châu** | [`DE_XUAT_CAP_NHAT_BACKEND_DONG_BO_FIRMWARE_GUI_CHAU.md`](./DE_XUAT_CAP_NHAT_BACKEND_DONG_BO_FIRMWARE_GUI_CHAU.md) | 5 mục chỉnh sửa kèm `diff` chi tiết |
+| **Nhật ký tối ưu Firmware (`v1.2.4`)** | [`CHANGELOG_FIRMWARE.md`](./CHANGELOG_FIRMWARE.md) & [`FIRMWARE_HANDOFF.md`](./FIRMWARE_HANDOFF.md) | Chi tiết tối ưu ADC1/I2C Mutex, Dual-Core, Profiling & kết quả build |
 | **Mã nguồn Firmware ESP32-S3** | [`main/`](./main/) & [`main/README.md`](./main/README.md) | Firmware 4 tầng, ESP-IDF v4.4.8 |
 | **Cấu hình mẫu Wi-Fi / MQTT** | [`main/secrets.example.h`](./main/secrets.example.h) | Copy thành `main/secrets.h` khi build local |
 | **Sơ đồ chân phần cứng (SSOT)** | [`HARDWARE_MAP.md`](./HARDWARE_MAP.md) | Pinout PCB Altium Designer 26 (0 DRC) |

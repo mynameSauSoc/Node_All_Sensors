@@ -188,11 +188,21 @@ void sensor_task(void *pvParameters) {
     sensor_data_t data;
     uint32_t tick_sec = 0;
     uint32_t last_publish_sec = 0;
+#if ENABLE_PERF_PROFILING
+    int64_t prev_wake_us = esp_timer_get_time();
+    int64_t max_exec_us = 0;
+#endif
 
     mock_sensor_init(&data);
+    TickType_t last_wake_time = xTaskGetTickCount();
 
     while (1) {
         tick_sec++;
+#if ENABLE_PERF_PROFILING
+        int64_t t0_us = esp_timer_get_time();
+        int64_t period_us = t0_us - prev_wake_us;
+        prev_wake_us = t0_us;
+#endif
 
         bool urgent_alert = mock_sensor_update_multirate(&data, tick_sec);
         uint32_t publish_period = (data.power_mode == 1) ? PUBLISH_PERIOD_AC_SEC : PUBLISH_PERIOD_UPS_SEC;
@@ -214,7 +224,22 @@ void sensor_task(void *pvParameters) {
             }
         }
 
-        vTaskDelay(pdMS_TO_TICKS(AUDIO_FAST_LOOP_MS));
+#if ENABLE_PERF_PROFILING
+        int64_t exec_us = esp_timer_get_time() - t0_us;
+        if (exec_us > max_exec_us) {
+            max_exec_us = exec_us;
+        }
+        if (tick_sec % PERF_LOG_PERIOD_SEC == 0) {
+            ESP_LOGI(TAG, "[PERF][sensor_task] exec=%lldus max=%lldus period=%.2fms | HWM=%uB | Heap=%uB (min=%uB)",
+                     (long long)exec_us, (long long)max_exec_us, (double)period_us / 1000.0,
+                     (unsigned int)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)),
+                     (unsigned int)esp_get_free_heap_size(),
+                     (unsigned int)esp_get_minimum_free_heap_size());
+            max_exec_us = 0;
+        }
+#endif
+
+        vTaskDelayUntil(&last_wake_time, pdMS_TO_TICKS(AUDIO_FAST_LOOP_MS));
     }
 }
 
@@ -228,13 +253,24 @@ void publisher_task(void *pvParameters) {
     char topic_audio[128];
     char audio_payload[384];
     int64_t last_tier2_sent_us = 0;
+#if ENABLE_PERF_PROFILING
+    uint32_t pub_count = 0;
+#endif
 
     ESP_LOGI(TAG, "Publisher Task bat dau tren Core %d (Protocol Core)", xPortGetCoreID());
 
     while (1) {
         if (xQueueReceive(s_sensor_queue, &rx_data, portMAX_DELAY) == pdTRUE) {
+#if ENABLE_PERF_PROFILING
+            pub_count++;
+            if (pub_count % 6 == 0) {
+                ESP_LOGI(TAG, "[PERF][publisher_task] HWM=%uB | pub_count=%u",
+                         (unsigned int)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)),
+                         (unsigned int)pub_count);
+            }
+#endif
             const node_runtime_cfg_t *cfg = ota_remote_cfg_get();
-            const char *hw_id = (cfg != NULL && strlen(cfg->node_id) > 0) ? cfg->node_id : DEFAULT_HARDWARE_ID;
+            const char *hw_id = (cfg != NULL && strlen(cfg->node_id) > 0) ? cfg->node_id : "ESP32_S3_NODE";
             snprintf(topic_telemetry, sizeof(topic_telemetry), MQTT_TOPIC_TELEMETRY_FMT, hw_id);
 
             if (s_is_connected && s_mqtt_client != NULL) {
@@ -294,7 +330,7 @@ void publisher_task(void *pvParameters) {
 static void mqtt_handler(void *args, esp_event_base_t base, int32_t id, void *event_data) {
     esp_mqtt_event_handle_t event = (esp_mqtt_event_handle_t)event_data;
     const node_runtime_cfg_t *cfg = ota_remote_cfg_get();
-    const char *hw_id = (cfg != NULL && strlen(cfg->node_id) > 0) ? cfg->node_id : DEFAULT_HARDWARE_ID;
+    const char *hw_id = (cfg != NULL && strlen(cfg->node_id) > 0) ? cfg->node_id : "ESP32_S3_NODE";
 
     if (id == MQTT_EVENT_CONNECTED) {
         ESP_LOGI(TAG, "Da ket noi toi Eclipse Mosquitto 2.0 Broker!");

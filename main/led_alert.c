@@ -345,6 +345,9 @@ static void led_alert_task(void *pvParameters) {
              xPortGetCoreID(), LED_TASK_PERIOD_MS, LED_BLINK_FREQ_HZ);
 
     const uint32_t blink_period_us = 1000000U / LED_BLINK_FREQ_HZ; // ~333,333 us
+#if ENABLE_PERF_PROFILING
+    uint32_t led_ticks = 0;
+#endif
 
     while (1) {
         int64_t now_us = esp_timer_get_time();
@@ -412,6 +415,13 @@ static void led_alert_task(void *pvParameters) {
         }
 
         apply_pwm_outputs(s_duty_g, s_duty_b, s_duty_r);
+#if ENABLE_PERF_PROFILING
+        led_ticks++;
+        if (led_ticks % (uint32_t)(PERF_LOG_PERIOD_SEC * (1000 / LED_TASK_PERIOD_MS)) == 0) {
+            ESP_LOGI(TAG, "[PERF][led_alert_task] HWM=%uB",
+                     (unsigned int)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
+        }
+#endif
         vTaskDelay(pdMS_TO_TICKS(LED_TASK_PERIOD_MS));
     }
 }

@@ -11,6 +11,7 @@
 #include "esp_https_ota.h"
 #include "esp_http_server.h"
 #include "esp_system.h"
+#include "esp_mac.h"
 #include "cJSON.h"
 
 #include "app_config.h"
@@ -29,6 +30,24 @@ static const char *TAG = "OTA_REMOTE_CFG";
 static node_runtime_cfg_t s_cfg;
 static char s_ota_url[192] = {0};
 
+/**
+ * @brief Tự động sinh Hardware ID duy nhất từ địa chỉ Factory MAC trong eFuse của từng chip ESP32-S3.
+ *        Nhờ cơ chế này, chỉ cần biên dịch 1 file firmware duy nhất và nạp hàng loạt cho N node mà không bị trùng ID.
+ */
+static void generate_mac_hardware_id(char *out_buf, size_t max_len) {
+    uint8_t mac[6] = {0};
+    if (esp_efuse_mac_get_default(mac) == ESP_OK) {
+        snprintf(out_buf, max_len, "ESP32_S3_%02X%02X%02X", mac[3], mac[4], mac[5]);
+    } else {
+        snprintf(out_buf, max_len, "ESP32_S3_NODE");
+    }
+}
+
+static bool is_auto_or_empty_id(const char *str) {
+    if (!str || str[0] == '\0') return true;
+    return (strcasecmp(str, "AUTO") == 0);
+}
+
 static esp_err_t save_cfg_to_nvs(void) {
     nvs_handle_t handle;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
@@ -37,7 +56,6 @@ static esp_err_t save_cfg_to_nvs(void) {
         return err;
     }
 
-    nvs_set_str(handle, "room_id", s_cfg.room_id);
     nvs_set_str(handle, "node_id", s_cfg.node_id);
     nvs_set_u8(handle,  "node_role", s_cfg.node_role);
     nvs_set_u16(handle, "sensor_mask", s_cfg.sensor_mask);
@@ -51,8 +69,8 @@ static esp_err_t save_cfg_to_nvs(void) {
 
     err = nvs_commit(handle);
     nvs_close(handle);
-    ESP_LOGI(TAG, "Da luu NVS: Room=%s | ID=%s | User=%s | Role=%u | Mask=0x%04X | Mock=%u | TLS=%u | URI=%s",
-             s_cfg.room_id, s_cfg.node_id, s_cfg.mqtt_user, s_cfg.node_role,
+    ESP_LOGI(TAG, "Da luu NVS: ID=%s | User=%s | Role=%u | Mask=0x%04X | Mock=%u | TLS=%u | URI=%s",
+             s_cfg.node_id, s_cfg.mqtt_user, s_cfg.node_role,
              s_cfg.sensor_mask, s_cfg.use_mock_mode, s_cfg.mqtt_tls_enabled, s_cfg.mqtt_uri);
     return err;
 }
@@ -79,16 +97,23 @@ static void auto_detect_plugged_i2c_sensors(void) {
 }
 
 esp_err_t ota_remote_cfg_init(void) {
-    // 1. Nạp giá trị mặc định từ app_config.h
-    snprintf(s_cfg.room_id, sizeof(s_cfg.room_id), "%s", DEFAULT_ROOM_ID);
-    snprintf(s_cfg.node_id, sizeof(s_cfg.node_id), "%s", DEFAULT_HARDWARE_ID);
+    // 1. Nạp giá trị mặc định ban đầu (nếu DEFAULT_HARDWARE_ID rỗng -> tự sinh từ địa chỉ MAC chip)
+    if (!is_auto_or_empty_id(DEFAULT_HARDWARE_ID)) {
+        snprintf(s_cfg.node_id, sizeof(s_cfg.node_id), "%s", DEFAULT_HARDWARE_ID);
+    } else {
+        generate_mac_hardware_id(s_cfg.node_id, sizeof(s_cfg.node_id));
+    }
     s_cfg.node_role     = NODE_ROLE_CURRENT;
     s_cfg.sensor_mask   = ROLE_MASK_ALL_SENSORS;
     s_cfg.use_mock_mode = USE_MOCK_SENSOR_MODE;
     snprintf(s_cfg.wifi_ssid, sizeof(s_cfg.wifi_ssid), "%s", WIFI_SSID_DEFAULT);
     snprintf(s_cfg.wifi_pass, sizeof(s_cfg.wifi_pass), "%s", WIFI_PASS_DEFAULT);
     snprintf(s_cfg.mqtt_uri,  sizeof(s_cfg.mqtt_uri),  "%s", MQTT_BROKER_URI_DEFAULT);
-    snprintf(s_cfg.mqtt_user, sizeof(s_cfg.mqtt_user), "%s", MQTT_USERNAME_DEFAULT);
+    if (!is_auto_or_empty_id(MQTT_USERNAME_DEFAULT)) {
+        snprintf(s_cfg.mqtt_user, sizeof(s_cfg.mqtt_user), "%s", MQTT_USERNAME_DEFAULT);
+    } else {
+        snprintf(s_cfg.mqtt_user, sizeof(s_cfg.mqtt_user), "%s", s_cfg.node_id);
+    }
     snprintf(s_cfg.mqtt_pass, sizeof(s_cfg.mqtt_pass), "%s", MQTT_PASSWORD_DEFAULT);
     s_cfg.mqtt_tls_enabled = MQTT_TLS_ENABLED_DEFAULT;
 
@@ -97,7 +122,6 @@ esp_err_t ota_remote_cfg_init(void) {
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle);
     if (err == ESP_OK) {
         size_t len;
-        len = sizeof(s_cfg.room_id);   nvs_get_str(handle, "room_id", s_cfg.room_id, &len);
         len = sizeof(s_cfg.node_id);   nvs_get_str(handle, "node_id", s_cfg.node_id, &len);
         nvs_get_u8(handle,  "node_role", &s_cfg.node_role);
         nvs_get_u16(handle, "sensor_mask", &s_cfg.sensor_mask);
@@ -110,9 +134,13 @@ esp_err_t ota_remote_cfg_init(void) {
         nvs_get_u8(handle,  "mqtt_tls", &s_cfg.mqtt_tls_enabled);
         nvs_close(handle);
 
-        // Bảo vệ tương thích ngược nếu NVS cũ lưu mqtt_user hoặc mqtt_pass rỗng
+        // Nếu NVS lưu node_id rỗng hoặc "AUTO" -> tự sinh theo MAC của chip
         bool repaired = false;
-        if (s_cfg.mqtt_user[0] == '\0') {
+        if (is_auto_or_empty_id(s_cfg.node_id)) {
+            generate_mac_hardware_id(s_cfg.node_id, sizeof(s_cfg.node_id));
+            repaired = true;
+        }
+        if (is_auto_or_empty_id(s_cfg.mqtt_user)) {
             snprintf(s_cfg.mqtt_user, sizeof(s_cfg.mqtt_user), "%s", s_cfg.node_id);
             repaired = true;
         }
@@ -164,7 +192,7 @@ static void wifi_ota_update_task(void *pvParameter) {
 void ota_remote_start_wifi_update(const char *firmware_url) {
     if (!firmware_url || strlen(firmware_url) < 7) return;
     snprintf(s_ota_url, sizeof(s_ota_url), "%s", firmware_url);
-    xTaskCreate(&wifi_ota_update_task, "wifi_ota_task", 8192, NULL, 6, NULL);
+    xTaskCreatePinnedToCore(&wifi_ota_update_task, "wifi_ota_task", 8192, NULL, 6, NULL, CORE_PROTOCOL);
 }
 
 void ota_remote_cfg_handle_mqtt_cmd(const char *json_str, int len) {
@@ -215,9 +243,8 @@ void ota_remote_cfg_handle_mqtt_cmd(const char *json_str, int len) {
             ota_remote_start_wifi_update(url_item->valuestring);
         }
     }
-    // 3. Lệnh Config (Đổi Room, Hardware ID, Vai trò, Mock Mode, Sensor Mask, MQTT User)
+    // 3. Lệnh Config (Đổi Hardware ID, Vai trò, Mock Mode, Sensor Mask, MQTT User)
     else if (strcmp(cmd, "config") == 0) {
-        cJSON *room_item      = cJSON_GetObjectItem(root, "room_id");
         cJSON *id_item        = cJSON_GetObjectItem(root, "node_id");
         cJSON *role_item      = cJSON_GetObjectItem(root, "role");
         cJSON *mask_item      = cJSON_GetObjectItem(root, "sensor_mask");
@@ -226,14 +253,18 @@ void ota_remote_cfg_handle_mqtt_cmd(const char *json_str, int len) {
         cJSON *mqtt_pass_item = cJSON_GetObjectItem(root, "mqtt_pass");
         bool credentials_changed = false;
 
-        if (cJSON_IsString(room_item)) {
-            snprintf(s_cfg.room_id, sizeof(s_cfg.room_id), "%s", room_item->valuestring);
-        }
         if (cJSON_IsString(id_item) && strlen(id_item->valuestring) > 0) {
-            snprintf(s_cfg.node_id, sizeof(s_cfg.node_id), "%s", id_item->valuestring);
-            if (!cJSON_IsString(mqtt_user_item)) {
-                // Tự đồng bộ mqtt_user = node_id để khớp quy tắc ACL `devices/%u/...`
-                snprintf(s_cfg.mqtt_user, sizeof(s_cfg.mqtt_user), "%s", s_cfg.node_id);
+            if (is_auto_or_empty_id(id_item->valuestring)) {
+                generate_mac_hardware_id(s_cfg.node_id, sizeof(s_cfg.node_id));
+                if (!cJSON_IsString(mqtt_user_item)) {
+                    // Khi dùng mã MAC tự sinh, giữ mqtt_user = Node_All_Sensors để đi thẳng qua Mosquitto vào Backend Auto-Discovery
+                    snprintf(s_cfg.mqtt_user, sizeof(s_cfg.mqtt_user), "%s", "Node_All_Sensors");
+                }
+            } else {
+                snprintf(s_cfg.node_id, sizeof(s_cfg.node_id), "%s", id_item->valuestring);
+                if (!cJSON_IsString(mqtt_user_item)) {
+                    snprintf(s_cfg.mqtt_user, sizeof(s_cfg.mqtt_user), "%s", s_cfg.node_id);
+                }
             }
             credentials_changed = true;
         }
@@ -362,25 +393,35 @@ static esp_err_t setup_portal_get_handler(httpd_req_t *req) {
         "<option value='0'%s>Tắt (TCP 1883 - Test LAN)</option>"
         "<option value='1'%s>Bật (MQTTS TLS 8883 - Production)</option>"
         "</select>"
-        "<label>5. Hardware ID (Mã định danh trạm):</label>"
-        "<input type='text' name='node_id' value='%s' required>"
+        "<label>5. Hardware ID (nhập AUTO để tự lấy theo MAC chip %s):</label>"
+        "<input type='text' name='node_id' value='%s' placeholder='AUTO hoặc tên trạm (vd: Node_All_Sensors)'>"
         "<label>6. MQTT Username (ACL %%u, mặc định = Hardware ID):</label>"
-        "<input type='text' name='mqtt_user' value='%s' required>"
+        "<input type='text' name='mqtt_user' value='%s'>"
         "<label>7. MQTT Password / Secret (để trống nếu giữ nguyên):</label>"
         "<input type='password' name='mqtt_pass' value='' placeholder='Nhập MQTT_DEVICE_PASSWORD mới nếu đổi'>"
-        "<label>8. Phòng lắp đặt (Room Code):</label>"
-        "<input type='text' name='room_id' value='%s' required>"
+        "<label>8. Vai trò trạm cảm biến (Node Role):</label>"
+        "<select name='role'>"
+        "<option value='1'%s>1 - Node Bàn đọc (INMP441 + BH1750 + 3 LED)</option>"
+        "<option value='2'%s>2 - Node Cột (SCD40 + BH1750 + INMP441 + Loa + OLED)</option>"
+        "<option value='3'%s>3 - Node Kệ sách (SHT30 + BH1750 + Sharp PM2.5 + Gas)</option>"
+        "<option value='4'%s>4 - Trạm Đầy Đủ Cảm Biến (Node All Sensors)</option>"
+        "</select>"
         "<label>9. Chế độ vận hành:</label>"
         "<select name='mock'>"
         "<option value='0'%s>Phần cứng thật (PCB Altium)</option>"
         "<option value='1'%s>Mô phỏng Gaussian (Test)</option>"
         "</select>"
+        "<p style='font-size:11px;color:#94a3b8;margin-top:10px'>* Việc gán Node thuộc Phòng nào & tọa độ trên bản đồ 2D được thực hiện trên giao diện Web Dashboard của Server.</p>"
         "<button type='submit'>Lưu Cấu Hình & Kết Nối Lại</button>"
         "</form></div></body></html>",
         s_cfg.wifi_ssid, s_cfg.mqtt_uri,
         (s_cfg.mqtt_tls_enabled == 0) ? " selected" : "",
         (s_cfg.mqtt_tls_enabled == 1) ? " selected" : "",
-        s_cfg.node_id, s_cfg.mqtt_user, s_cfg.room_id,
+        s_cfg.node_id, s_cfg.node_id, s_cfg.mqtt_user,
+        (s_cfg.node_role == 1) ? " selected" : "",
+        (s_cfg.node_role == 2) ? " selected" : "",
+        (s_cfg.node_role == 3) ? " selected" : "",
+        (s_cfg.node_role >= 4 || s_cfg.node_role == 0) ? " selected" : "",
         (s_cfg.use_mock_mode == 0) ? " selected" : "",
         (s_cfg.use_mock_mode == 1) ? " selected" : "");
 
@@ -419,21 +460,27 @@ static esp_err_t setup_portal_save_handler(httpd_req_t *req) {
         }
         if (httpd_query_key_value(query, "node_id", val, sizeof(val)) == ESP_OK) {
             url_decode_inplace(val);
-            if (strlen(val) > 0) {
+            if (is_auto_or_empty_id(val)) {
+                generate_mac_hardware_id(s_cfg.node_id, sizeof(s_cfg.node_id));
+            } else {
                 strncpy(s_cfg.node_id, val, sizeof(s_cfg.node_id) - 1);
                 s_cfg.node_id[sizeof(s_cfg.node_id) - 1] = '\0';
             }
         }
         if (httpd_query_key_value(query, "mqtt_user", val, sizeof(val)) == ESP_OK) {
             url_decode_inplace(val);
-            if (strlen(val) > 0) {
-                // Nếu người dùng đổi node_id mà giữ nguyên ô mqtt_user cũ bằng prev_node_id -> tự cập nhật theo node_id mới
-                if (strcmp(s_cfg.node_id, prev_node_id) != 0 && strcmp(val, prev_node_id) == 0) {
-                    snprintf(s_cfg.mqtt_user, sizeof(s_cfg.mqtt_user), "%s", s_cfg.node_id);
+            if (is_auto_or_empty_id(val)) {
+                snprintf(s_cfg.mqtt_user, sizeof(s_cfg.mqtt_user), "%s", "Node_All_Sensors");
+            } else if (strcmp(s_cfg.node_id, prev_node_id) != 0 && strcmp(val, prev_node_id) == 0) {
+                // Nếu chuyển sang mã MAC ESP32_S3_XXXXXX, giữ mqtt_user = Node_All_Sensors để thông qua Mosquitto ACL ngay lập tức
+                if (strncmp(s_cfg.node_id, "ESP32_S3_", 9) == 0) {
+                    snprintf(s_cfg.mqtt_user, sizeof(s_cfg.mqtt_user), "%s", "Node_All_Sensors");
                 } else {
-                    strncpy(s_cfg.mqtt_user, val, sizeof(s_cfg.mqtt_user) - 1);
-                    s_cfg.mqtt_user[sizeof(s_cfg.mqtt_user) - 1] = '\0';
+                    snprintf(s_cfg.mqtt_user, sizeof(s_cfg.mqtt_user), "%s", s_cfg.node_id);
                 }
+            } else {
+                strncpy(s_cfg.mqtt_user, val, sizeof(s_cfg.mqtt_user) - 1);
+                s_cfg.mqtt_user[sizeof(s_cfg.mqtt_user) - 1] = '\0';
             }
         }
         if (httpd_query_key_value(query, "mqtt_pass", val, sizeof(val)) == ESP_OK) {
@@ -443,10 +490,15 @@ static esp_err_t setup_portal_save_handler(httpd_req_t *req) {
                 s_cfg.mqtt_pass[sizeof(s_cfg.mqtt_pass) - 1] = '\0';
             }
         }
-        if (httpd_query_key_value(query, "room_id", val, sizeof(val)) == ESP_OK) {
-            url_decode_inplace(val);
-            strncpy(s_cfg.room_id, val, sizeof(s_cfg.room_id) - 1);
-            s_cfg.room_id[sizeof(s_cfg.room_id) - 1] = '\0';
+        if (httpd_query_key_value(query, "role", val, sizeof(val)) == ESP_OK) {
+            uint8_t r = (uint8_t)atoi(val);
+            if (r >= 1 && r <= 4) {
+                s_cfg.node_role = r;
+                if (r == 1)      s_cfg.sensor_mask = ROLE_MASK_NODE1_TABLE;
+                else if (r == 2) s_cfg.sensor_mask = ROLE_MASK_NODE2_COLUMN;
+                else if (r == 3) s_cfg.sensor_mask = ROLE_MASK_NODE3_SHELF;
+                else             s_cfg.sensor_mask = ROLE_MASK_ALL_SENSORS;
+            }
         }
         if (httpd_query_key_value(query, "mock", val, sizeof(val)) == ESP_OK) {
             s_cfg.use_mock_mode = (uint8_t)atoi(val);

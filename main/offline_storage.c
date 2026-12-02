@@ -121,7 +121,7 @@ void offline_storage_flush_batch(esp_mqtt_client_handle_t mqtt_client, const cha
         return;
     }
 
-    const char *hw_id = (hardware_id != NULL && strlen(hardware_id) > 0) ? hardware_id : DEFAULT_HARDWARE_ID;
+    const char *hw_id = (hardware_id != NULL && strlen(hardware_id) > 0) ? hardware_id : "ESP32_S3_NODE";
 
     FILE *f = fopen(OFFLINE_FILE_PATH, "rb");
     if (f == NULL) {

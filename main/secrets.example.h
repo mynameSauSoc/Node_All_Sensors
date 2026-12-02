@@ -12,6 +12,9 @@
  * - Có thể bỏ qua bước tạo secrets.h và cấu hình trực tiếp qua Wi-Fi AP "TQB_NODE_SETUP" tại http://192.168.4.1/.
  */
 
+// Tùy chọn: Để trống hoặc bỏ comment nếu muốn gắn tên cố định (vd "Node_All_Sensors") khi build local.
+// Nếu không khai báo, mạch tự lấy địa chỉ MAC gốc của chip (vd "ESP32_S3_A1B2C3").
+// #define SECRET_HARDWARE_ID    "Node_All_Sensors"
 #define SECRET_WIFI_SSID      "TEN_WIFI_THU_VIEN"
 #define SECRET_WIFI_PASS      "MAT_KHAU_WIFI_THU_VIEN"
 #define SECRET_MQTT_URI       "mqtt://192.168.1.100:1883"
