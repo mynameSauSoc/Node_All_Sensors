@@ -47,17 +47,9 @@ esp_err_t drv_adc_sensors_init(void) {
     // Trạng thái nghỉ: Mức THẤP (0) để ngắt BJT SS8050 -> LED Sharp TẮT hoàn toàn
     gpio_set_level(SHARP_LED_Trigger_PIN, 0);
 
-    // 2. Cấu hình ADC1 ESP32-S3 (Độ phân giải 12-bit: 0 - 4095; Suy hao 11dB: đo tuyến tính 0 - 3100 mV)
+    // 2. Cấu hình ADC1 ESP32-S3 (Độ phân giải 12-bit: 0 - 4095; Suy hao 12dB: đo tuyến tính 0 - 3100 mV)
     adc1_config_width(ADC_WIDTH_BIT_12);
     adc1_config_channel_atten((adc1_channel_t)ADC_CH_SHARP_PM25, ADC_ATTEN_DB_12);
-#if ENABLE_CONFLICTING_ADC1_GAS_UPS
-    adc1_config_channel_atten((adc1_channel_t)ADC_CH_GAS_SO2,    ADC_ATTEN_DB_12);
-    adc1_config_channel_atten((adc1_channel_t)ADC_CH_GAS_NO2,    ADC_ATTEN_DB_12);
-    adc1_config_channel_atten((adc1_channel_t)ADC_CH_GAS_VOC,    ADC_ATTEN_DB_12);
-    adc1_config_channel_atten((adc1_channel_t)ADC_CH_UPS_BATTERY, ADC_ATTEN_DB_12);
-#else
-    ESP_LOGW(TAG, "Bo qua cau hinh ADC1_CH3..CH6 (Gas/UPS) de tranh xung dot GPIO 4-7 voi I2S0/I2S1");
-#endif
 
     // 3. Khởi tạo hiệu chuẩn ADC Cal (eFuse Vref nội)
     esp_adc_cal_characterize(ADC_UNIT_1, ADC_ATTEN_DB_12, ADC_WIDTH_BIT_12, 1100, &s_adc_chars);
@@ -129,48 +121,4 @@ void drv_dust_read_all_fractions(float *pm1_0, float *pm2_5, float *pm4_0, float
     if (pm1_0) *pm1_0 = app_clampf(pm25 * 0.55f, SANITIZER_PM_MIN_UGM3, SANITIZER_PM_MAX_UGM3);
     if (pm4_0) *pm4_0 = app_clampf(pm25 * 1.15f, SANITIZER_PM_MIN_UGM3, SANITIZER_PM_MAX_UGM3);
     if (pm10)  *pm10  = app_clampf(pm25 * 1.35f, SANITIZER_PM_MIN_UGM3, SANITIZER_PM_MAX_UGM3);
-}
-
-// Đọc nồng độ khí độc SO2, NO2, VOCs từ các kênh ADC qua mạch tiền khuếch đại AFE
-void drv_gas_sensors_read(float *so2_ppb, float *no2_ppb, float *voc_ppb) {
-#if ENABLE_CONFLICTING_ADC1_GAS_UPS
-    int raw_so2 = adc1_get_raw((adc1_channel_t)ADC_CH_GAS_SO2);
-    int raw_no2 = adc1_get_raw((adc1_channel_t)ADC_CH_GAS_NO2);
-    int raw_voc = adc1_get_raw((adc1_channel_t)ADC_CH_GAS_VOC);
-
-    // Quy đổi điện áp sang đơn vị phần tỷ (ppb)
-    if (so2_ppb) *so2_ppb = ((float)raw_so2 / 4095.0f) * 20.0f;
-    if (no2_ppb) *no2_ppb = ((float)raw_no2 / 4095.0f) * 20.0f;
-    if (voc_ppb) *voc_ppb = ((float)raw_voc / 4095.0f) * 500.0f;
-#else
-    // Vô hiệu hóa đọc ADC1_CH3..CH5 (GPIO 4..6) để không xung đột với I2S0 INMP441
-    if (so2_ppb) *so2_ppb = 0.0f;
-    if (no2_ppb) *no2_ppb = 0.0f;
-    if (voc_ppb) *voc_ppb = 0.0f;
-#endif
-}
-
-// Đọc điện áp Pin dự phòng UPS (ADC1_CH6 qua cầu phân áp 1/2)
-void drv_ups_power_read(int *power_mode, int *battery_pct) {
-#if ENABLE_CONFLICTING_ADC1_GAS_UPS
-    int raw_bat = adc1_get_raw((adc1_channel_t)ADC_CH_UPS_BATTERY);
-    uint32_t mv = esp_adc_cal_raw_to_voltage(raw_bat, &s_adc_chars);
-    float v_adc = (float)mv / 1000.0f;
-
-    // Cầu phân áp 1:2 -> V_pin = V_adc * 2.0
-    float v_bat = v_adc * 2.0f;
-
-    // Pin Lithium 18650: 3.0V = 0%, 4.2V = 100%
-    int pct = (int)(((v_bat - 3.0f) / (4.2f - 3.0f)) * 100.0f);
-    if (pct < 0) pct = 0;
-    if (pct > 100) pct = 100;
-
-    if (battery_pct) *battery_pct = pct;
-    // Nếu điện áp > 4.10V thì mạch đang được cắm sạc điện lưới AC
-    if (power_mode)  *power_mode  = (v_bat >= 4.10f) ? 1 : 0;
-#else
-    // Vô hiệu hóa đọc ADC1_CH6 (GPIO 7) để không xung đột với I2S1 MAX98357A
-    if (battery_pct) *battery_pct = 100;
-    if (power_mode)  *power_mode  = 1;
-#endif
 }

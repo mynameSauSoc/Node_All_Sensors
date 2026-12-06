@@ -61,14 +61,12 @@ void mock_sensor_init(sensor_data_t *data) {
     data->pm4_0          = 15.5f;
     data->pm10           = 18.2f;
 
-    data->so2_ppb        = 3.1f;
-    data->no2_ppb        = 4.2f;
-    data->voc_ppb        = 112.0f;
-
-    data->power_mode     = 1; // AC
-    data->battery_pct    = 98;
+    data->power_mode     = 1; // Nguồn 5V (DC/UPS OR-ing phần cứng)
+    data->battery_pct    = 100;
     data->offline_cached = 0;
     data->wifi_rssi      = -55;
+    data->wifi_connected = false;
+    data->mqtt_connected = false;
 
     data->alert_flag     = 0;
     strcpy(data->status, "GREEN_NORMAL");
@@ -205,22 +203,9 @@ bool mock_sensor_update_multirate(sensor_data_t *data, uint32_t tick_sec) {
             }
         }
 
-        if (mask & SENSOR_MASK_GAS) {
-            if (!is_mock) {
-                drv_gas_sensors_read(&data->so2_ppb, &data->no2_ppb, &data->voc_ppb);
-            } else {
-                data->so2_ppb = random_range(2.8f, 4.0f);
-                data->no2_ppb = random_range(3.5f, 4.8f);
-                data->voc_ppb = random_range(105.0f, 125.0f);
-            }
-        }
-
-        if (!is_mock) {
-            drv_ups_power_read(&data->power_mode, &data->battery_pct);
-        } else {
-            data->power_mode  = 1;
-            data->battery_pct = 98;
-        }
+        // UPS trên PCB dùng mạch phần cứng MOD_UPS_5V + diode OR-ing (không qua ADC)
+        data->power_mode  = 1;
+        data->battery_pct = 100;
     }
 
     // -------------------------------------------------------------------------

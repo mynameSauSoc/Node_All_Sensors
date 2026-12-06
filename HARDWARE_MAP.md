@@ -6,11 +6,11 @@
 ---
 
 ## 1. THÔNG SỐ VI ĐIỀU KHIỂN TRUNG TÂM
-- **Chipset**: ESP32-S3 (ESP32-S3-WROOM-1 / DevKit N16, Revision v0.2)
-- **Bộ nhớ Flash**: 16 MB SPI Flash (Quad SPI, 80 MHz)
-- **Bộ nhớ RAM**: 512 KB Internal SRAM (Không dùng external PSRAM)
-- **Cổng nạp & Console Log**: Native USB-Serial/JTAG (`COM3`, VID:PID `303A:1001`, GPIO 19 D-, GPIO 20 D+)
-- **Nguồn cấp vận hành**: 5V DC (Cổng USB Type-C hoặc Module sạc dự phòng UPS 18650)
+- **Chipset**: ESP32-S3 (`ESP32-S3-DevKitC-1 N8R8`)
+- **Bộ nhớ Flash**: 8 MB SPI Flash (Quad SPI, 80 MHz) — khớp `sdkconfig` (`CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y`)
+- **Bộ nhớ RAM**: 512 KB Internal SRAM (đủ dùng cho cấu hình Tầng 1 hiện tại; giữ trống `GPIO 33–37` sẵn sàng bật Octal PSRAM khi cần)
+- **Cổng nạp & Console Log**: Native USB-Serial/JTAG (`COMx`, VID:PID `303A:1001`, GPIO 19 D-, GPIO 20 D+)
+- **Nguồn cấp vận hành**: 5V DC (`JACK1` + cầu chì PPTC `F1` 2A) và mạch UPS 5V dự phòng (`MOD_UPS_5V` + pin 18650 `J_BAT`) ghép tự động bằng 2 diode Schottky OR-ing (`D_DC`, `D_BAT`) vào `+5V_BUS` (hoạt động hoàn toàn bằng phần cứng, không dùng chân ADC của ESP32)
 
 ---
 
@@ -18,27 +18,23 @@
 
 | Chân ESP32-S3 | Tên Ngoại Vi / Module | Chuẩn Giao Tiếp | Mức Điện Áp | Thông Số / Địa Chỉ I2C / Kênh ADC | Chức Năng Chi Tiết |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **GPIO 1** | Bóng LED Đơn Sắc Xanh Lá | GPIO Output | 3.3V | Active HIGH (qua trở 330Ω) | Báo trạng thái an toàn: Tiếng ồn $\le$ 45 dBA |
-| **GPIO 2** | Bóng LED Đơn Sắc Xanh Dương | GPIO Output | 3.3V | Active HIGH (qua trở 330Ω) | Báo mức nhắc nhở: Tiếng ồn 45 - 55 dBA |
-| **GPIO 42** | Bóng LED Đơn Sắc Đỏ | GPIO Output | 3.3V | Active HIGH (qua trở 330Ω) | Báo động nghiêm trọng: Tiếng ồn > 55 dBA / Khí độc cao |
-| **GPIO 8** | Shared I2C Bus (SDA) | I2C Data | 3.3V | Tần số 100 kHz (Pull-up 4.7kΩ) | Đường dữ liệu I2C cho toàn bộ cảm biến số |
-| **GPIO 9** | Shared I2C Bus (SCL) | I2C Clock | 3.3V | Tần số 100 kHz (Pull-up 4.7kΩ) | Đường xung nhịp I2C cho toàn bộ cảm biến số |
-| *I2C Bus* | **BH1750** | I2C Slave | 3.3V | **Địa chỉ: `0x23`** | Đo độ rọi bàn đọc (Lux), chu kỳ 5 giây |
-| *I2C Bus* | **SHT30 / SHT31** | I2C Slave | 3.3V | **Địa chỉ: `0x44`** | Đo nhiệt độ (°C) và độ ẩm (%RH), chu kỳ 10 giây |
-| *I2C Bus* | **SCD40 (NDIR)** | I2C Slave | 3.3V / 5V | **Địa chỉ: `0x62`** | Đo nồng độ khí CO2 thực tế (ppm), chu kỳ 10 giây |
-| *I2C Bus* | **OLED 0.96" SSD1306** | I2C Display | 3.3V | **Địa chỉ: `0x3C`** (dự phòng `0x3D`) | Màn hình 128x64 hiển thị IP, QR Code, chỉ số |
-| **GPIO 4** | Micro INMP441 (SCK/BCLK) | I2S0 Rx Clock | 3.3V | 16-bit, 16 kHz DMA | Xung nhịp bit thu âm từ micro số MEMS |
-| **GPIO 5** | Micro INMP441 (WS/LRCLK) | I2S0 Rx Word Sel | 3.3V | 16-bit, 16 kHz DMA | Chọn kênh trái/phải tín hiệu âm thanh thu |
-| **GPIO 6** | Micro INMP441 (SD) | I2S0 Rx Serial Data | 3.3V | Dữ liệu PCM 16-bit | Đường dữ liệu âm thanh số từ micro vào ESP32-S3 |
-| **GPIO 15** | Mạch Loa MAX98357A (BCLK)| I2S1 Tx Clock | 3.3V / 5V | 16-bit, 16 kHz DMA | Xung nhịp bit phát âm thanh cảnh báo |
-| **GPIO 16** | Mạch Loa MAX98357A (LRC) | I2S1 Tx Word Sel | 3.3V / 5V | 16-bit, 16 kHz DMA | Chọn kênh phát âm thanh ra Amply Class-D |
-| **GPIO 7** | Mạch Loa MAX98357A (DIN) | I2S1 Tx Serial Data | 3.3V / 5V | Dữ liệu PCM phát | Dữ liệu âm thanh phát ra Amply và Loa 1W 8Ω |
-| **GPIO 10** | Sharp GP2Y1014AU0F (LED) | GPIO Output | 3.3V -> 5V BJT| Xung 0.32ms chu kỳ 10ms | Kích xung phát LED hồng ngoại đo bụi mịn PM2.5 |
-| **GPIO 3** | Sharp GP2Y1014AU0F (Vo) | ADC Input | 0 - 3.1V | **ADC1_CHANNEL_2** (Atten 11dB) | Đọc điện áp tán xạ đo nồng độ bụi PM2.5 |
-| **Chân Mở Rộng**| Module Khí SO2 (AFE) | ADC Input | 0 - 3.1V | **ADC1_CHANNEL_3** (Atten 11dB) | Đo khí SO2 gây axit hoá tài liệu (ppb) |
-| **Chân Mở Rộng**| Module Khí NO2 (AFE) | ADC Input | 0 - 3.1V | **ADC1_CHANNEL_4** (Atten 11dB) | Đo khí NO2 gây ố vàng trang sách (ppb) |
-| **Chân Mở Rộng**| Module Khí VOCs (AFE) | ADC Input | 0 - 3.1V | **ADC1_CHANNEL_5** (Atten 11dB) | Đo hợp chất hữu cơ bay hơi VOCs (ppb) |
-| **Chân Mở Rộng**| Phân Áp Nguồn Pin UPS | ADC Input | 0 - 3.1V | **ADC1_CHANNEL_6** (Cầu trở 1:2) | Đo dung lượng Pin UPS (%) và trạng thái mất điện lưới |
+| **GPIO 1** | Bóng LED Đơn Sắc Xanh Lá (`G_LED`) | GPIO Output (PWM) | 3.3V | Active HIGH (qua trở `R7` 330Ω) | Báo trạng thái an toàn: Tiếng ồn $\le$ 45 dBA |
+| **GPIO 2** | Bóng LED Đơn Sắc Xanh Dương (`B_LED`) | GPIO Output (PWM) | 3.3V | Active HIGH (qua trở `R8` 100Ω) | Báo mức nhắc nhở: Tiếng ồn 45 – 65 dBA hoặc lệnh `WARN_PULSE` |
+| **GPIO 42** | Bóng LED Đơn Sắc Đỏ (`R_LED`) | GPIO Output (PWM) | 3.3V | Active HIGH (qua trở `R9` 330Ω) | Báo động nghiêm trọng: Tiếng ồn > 65 dBA (nháy 3 Hz) hoặc đỉnh $\ge$ 85 dBA |
+| **GPIO 8** | Shared I2C Bus (SDA) | I2C Data | 3.3V | Tần số 100 kHz (Pull-up `R5` 4.7kΩ) | Đường dữ liệu I2C cho toàn bộ cảm biến số & OLED |
+| **GPIO 9** | Shared I2C Bus (SCL) | I2C Clock | 3.3V | Tần số 100 kHz (Pull-up `R6` 4.7kΩ) | Đường xung nhịp I2C cho toàn bộ cảm biến số & OLED |
+| *I2C Bus* | **BH1750** (`J_BH1750`) | I2C Slave | 3.3V | **Địa chỉ: `0x23`** | Đo độ rọi bàn đọc (Lux), chu kỳ 5 giây |
+| *I2C Bus* | **SHT30 / SHT31** (`J_SHT30`) | I2C Slave | 3.3V | **Địa chỉ: `0x44`** | Đo nhiệt độ (°C) và độ ẩm (%RH), chu kỳ 10 giây |
+| *I2C Bus* | **SCD40 (NDIR)** (`J_SCD40`) | I2C Slave | 3.3V | **Địa chỉ: `0x62`** | Đo nồng độ khí CO2 thực tế (ppm), chu kỳ 10 giây |
+| *I2C Bus* | **OLED 1.3" SH1106** (`J_OLED`) | I2C Display | 3.3V | **Địa chỉ: `0x3C`** (`OLED_DRIVER_SH1106=1`, offset cột 2) | Màn hình 128×64 hiển thị Wi-Fi/MQTT, trạng thái, dBA, CO2, PM2.5, T/RH/Lux |
+| **GPIO 4** | Micro INMP441 (SCK/BCLK) | I2S0 Rx Clock | 3.3V | 32-bit slot, 16 kHz DMA (`J_MIC.3`) | Xung nhịp bit thu âm từ micro số MEMS |
+| **GPIO 5** | Micro INMP441 (WS/LRCLK) | I2S0 Rx Word Sel | 3.3V | 16 kHz DMA (`J_MIC.4`, L/R nối GND) | Chọn kênh trái tín hiệu âm thanh thu |
+| **GPIO 6** | Micro INMP441 (SD) | I2S0 Rx Serial Data | 3.3V | Dữ liệu PCM (`J_MIC.5`) | Đường dữ liệu âm thanh số từ micro vào ESP32-S3 |
+| **GPIO 15** | Mạch Loa MAX98357A (BCLK) | I2S1 Tx Clock | 5V (`+5V_BUS`) | 16-bit, 16 kHz DMA (`J_SPK.3`) | Xung nhịp bit phát âm thanh cảnh báo |
+| **GPIO 16** | Mạch Loa MAX98357A (LRC) | I2S1 Tx Word Sel | 5V (`+5V_BUS`) | 16-bit, 16 kHz DMA (`J_SPK.4`) | Chọn kênh phát âm thanh ra Amply Class-D |
+| **GPIO 7** | Mạch Loa MAX98357A (DIN) | I2S1 Tx Serial Data | 5V (`+5V_BUS`) | Dữ liệu PCM phát (`J_SPK.5`) | Dữ liệu âm thanh phát ra Amply và Loa |
+| **GPIO 10** | Sharp GP2Y1014AU0F (LED) | GPIO Output | 3.3V $\rightarrow$ BJT `Q_DUST` SS8050 | Xung 320µs qua `R_B` 1kΩ (`J_DUST.3`) | Kích xung phát LED hồng ngoại đo bụi mịn PM2.5 |
+| **GPIO 3** | Sharp GP2Y1014AU0F (Vo) | ADC Input | 0 – 2.8V | **ADC1_CHANNEL_2** (Atten 12dB, `R2=10k`, `R3=20k`, `Cf=1nF`, x1.5) | Đọc điện áp tán xạ đo nồng độ bụi PM2.5 |
 | **GPIO 19** | Native USB D- | USB JTAG | 3.3V | USB D- Differential Pair | Nạp firmware và xuất log console tốc độ cao |
 | **GPIO 20** | Native USB D+ | USB JTAG | 3.3V | USB D+ Differential Pair | Nạp firmware và xuất log console tốc độ cao |
 

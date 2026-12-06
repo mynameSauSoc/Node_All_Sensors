@@ -21,7 +21,7 @@ static const char *TAG = "DRV_I2C";
 static bool s_i2c_initialized = false;
 static bool s_oled_ready      = false;
 static uint8_t s_oled_addr    = 0x3C;
-static bool s_is_sh1106       = false; // Cờ nhận biết SH1106 (cần offset cột = 2)
+static bool s_is_sh1106       = (OLED_DRIVER_SH1106 != 0); // OLED 1.3" SH1106 dùng offset cột = 2
 static SemaphoreHandle_t s_i2c_mutex = NULL;
 static uint8_t s_i2c_timeout_streak = 0;
 
@@ -505,9 +505,20 @@ void drv_oled_update(const sensor_data_t *data) {
     if (!data) return;
 
     char line1[32], line2[32], line3[32], line4[32];
+    const char *short_state = "NORM";
+    if (strstr(data->status, "RED") != NULL || strstr(data->status, "ALERT") != NULL) {
+        short_state = "ALERT";
+    } else if (strstr(data->status, "STAFF") != NULL) {
+        short_state = "STAFF";
+    } else if (strstr(data->status, "WARN") != NULL || strstr(data->status, "BLUE") != NULL) {
+        short_state = "WARN";
+    }
 
-    // Dòng 1: Trạng thái yên tĩnh / cảnh báo tại chỗ
-    snprintf(line1, sizeof(line1), "TQB: %s", data->status);
+    // Dòng 1: Trạng thái Wi-Fi / MQTT + Cảnh báo tại chỗ (tối đa 21 ký tự)
+    snprintf(line1, sizeof(line1), "W:%s M:%s %s",
+             data->wifi_connected ? "OK" : "--",
+             data->mqtt_connected ? "OK" : "--",
+             short_state);
 
     // Dòng 2: Độ ồn LAeq
     if (data->laeq_db >= 30.0f) {
@@ -520,7 +531,7 @@ void drv_oled_update(const sensor_data_t *data) {
     snprintf(line3, sizeof(line3), "CO2:%uppm PM:%.1f", data->co2_ppm, data->pm25);
 
     // Dòng 4: Nhiệt độ, Độ ẩm & Lux
-    snprintf(line4, sizeof(line4), "%.1fC %.0f%% %.0fLux", data->temp, data->rh, data->lux);
+    snprintf(line4, sizeof(line4), "%.1fC %.0f%% %.0fLx", data->temp, data->rh, data->lux);
 
     if (s_oled_ready && i2c_lock()) {
         oled_clear();

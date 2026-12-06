@@ -60,7 +60,7 @@
 #else
 #define DEFAULT_HARDWARE_ID         "Node_All_Sensors"
 #endif
-#define FIRMWARE_VERSION            "1.2.4"
+#define FIRMWARE_VERSION            "1.2.5"
 
 // =============================================================================
 // 2. CẤU HÌNH MẠNG WI-FI, PORTAL CÀI ĐẶT & MQTT BROKER (KHÔNG HARDCODE SECRET THẬT)
@@ -145,6 +145,9 @@
 #define I2C_ADDR_SHT30              0x44
 #define I2C_ADDR_SCD40              0x62
 
+// Màn hình OLED 1.3" dùng chip SH1106 (offset cột = 2); đặt 0 nếu dùng OLED 0.96" SSD1306
+#define OLED_DRIVER_SH1106          1
+
 /**
  * --- C. Bus Âm thanh Số I2S DMA Kép (Micro INMP441 & Amply MAX98357A) ---
  * Lưu ý: Cấm dùng GPIO 35, 36, 37 (chiếm dụng bởi Octal PSRAM trên N16R8).
@@ -160,27 +163,16 @@
 #define I2S_SPK_DIN_PIN             7
 
 /**
- * --- D. Cụm Cảm biến Bụi Sharp GP2Y1014AU0F & Kênh ADC1 ---
+ * --- D. Cụm Cảm biến Bụi Sharp GP2Y1014AU0F (ADC1) ---
  * - GPIO 10: Xung kích BJT NPN SS8050 (280us lấy mẫu, tổng xung 320us).
- * - GPIO 3 : ADC1_CH2 đọc qua cầu phân áp 10k:20k -> Nhân ngược 1.5x.
+ * - GPIO 3 : ADC1_CH2 đọc qua cầu phân áp R2=10k : R3=20k + Cf=1nF -> Nhân ngược 1.5x.
+ * Lưu ý nguồn UPS: PCB dùng mạch sạc/boost MOD_UPS_5V + pin 18650 (J_BAT) qua 2 diode
+ * Schottky OR-ing (D_DC, D_BAT) cấp trực tiếp vào +5V_BUS (tự động hoàn toàn bằng phần cứng,
+ * không dùng chân ADC của ESP32-S3).
  */
 #define SHARP_LED_Trigger_PIN       10
 #define ADC_CH_SHARP_PM25           2   // ADC1_CHANNEL_2 (GPIO 3)
 #define SHARP_DIVIDER_FACTOR        1.5f
-
-/**
- * @brief Bật/tắt đọc 4 kênh ADC1_CH3..CH6 (Gas SO2/NO2/VOC & Pin UPS).
- *        CẢNH BÁO PHẦN CỨNG: Trên ESP32-S3, ADC1_CH3..CH6 tương ứng GPIO 4..7,
- *        đang trùng với I2S0 (GPIO 4, 5, 6 - INMP441) và I2S1 (GPIO 7 - MAX98357A).
- *        Mặc định = 0 để tránh xung đột phần cứng I2S; khi gắn Gas/UPS cần dùng
- *        ADC I2C rời (vd: ADS1115) hoặc chuyển chân vật lý trên PCB.
- */
-#define ENABLE_CONFLICTING_ADC1_GAS_UPS 0
-
-#define ADC_CH_GAS_SO2              3
-#define ADC_CH_GAS_NO2              4
-#define ADC_CH_GAS_VOC              5
-#define ADC_CH_UPS_BATTERY          6
 
 // =============================================================================
 // 4. CHU KỲ ĐO ĐA TỐC ĐỘ, DSP ÂM HỌC & TRUYỀN TIN MQTT
@@ -260,16 +252,16 @@ typedef struct __attribute__((packed)) {
     float    rh;             // Độ ẩm (%RH) - 4 bytes
     float    lux;            // Ánh sáng (Lux) - 4 bytes
     float    pm25;           // Bụi mịn PM2.5 (ug/m3) - 4 bytes
-    float    so2_ppb;        // Khí SO2 (ppb) - 4 bytes
-    float    no2_ppb;        // Khí NO2 (ppb) - 4 bytes
-    float    voc_ppb;        // Khí VOCs (ppb) - 4 bytes
+    uint8_t  reserved[12];   // Dự phòng căn chỉnh đúng 64 bytes - 12 bytes
     uint16_t co2_ppm;        // Khí CO2 (ppm) - 2 bytes
     uint8_t  librarian_spk;  // Trạng thái Loa (0/1) - 1 byte
     uint8_t  alert_flag;     // Cờ cảnh báo khẩn (0/1) - 1 byte
-    uint8_t  power_mode;     // Nguồn (1: AC, 0: Pin UPS) - 1 byte
+    uint8_t  power_mode;     // Nguồn (1: AC/UPS phần cứng) - 1 byte
     uint8_t  battery_pct;    // % Pin dự phòng - 1 byte
     char     status[14];     // Mã trạng thái LED - 14 bytes (Tổng = 64 bytes)
 } offline_record_64b_t;
+
+_Static_assert(sizeof(offline_record_64b_t) == 64, "offline_record_64b_t phai dung 64 bytes");
 
 // =============================================================================
 // 8. CẤU TRÚC DỮ LIỆU ĐO CẢM BIẾN NODE (CHỈ CHỨA SỐ ĐO THÔ - BACKEND TÍNH LCS)
@@ -289,20 +281,19 @@ typedef struct {
     float    lux;            // Ánh sáng (Lux)
     uint16_t co2_ppm;        // Nồng độ CO2 (ppm)
 
-    // --- Bụi mịn & Khí độc (Sharp GP2Y10 + ADC) ---
+    // --- Bụi mịn (Sharp GP2Y1014AU0F + ADC1_CH2) ---
     float    pm1_0;
     float    pm25;
     float    pm4_0;
     float    pm10;
-    float    so2_ppb;
-    float    no2_ppb;
-    float    voc_ppb;
 
-    // --- Quản lý Nguồn Pin & Lưu trữ ---
-    int      power_mode;     // 1: AC, 0: Pin UPS
-    int      battery_pct;    // % Pin (0 - 100%)
+    // --- Quản lý Nguồn, Mạng & Lưu trữ ---
+    int      power_mode;     // 1: Nguồn 5V (DC/UPS OR-ing phần cứng)
+    int      battery_pct;    // 100 mặc định (UPS độc lập phần cứng)
     uint32_t offline_cached; // Số gói tin lưu trong Flash chờ đồng bộ
     int      wifi_rssi;      // Cường độ sóng Wi-Fi (dBm)
+    bool     wifi_connected; // Trạng thái kết nối Wi-Fi STA
+    bool     mqtt_connected; // Trạng thái kết nối MQTT Broker
 
     // --- Cảnh báo tại chỗ & Hiển thị OLED ---
     int      alert_flag;     // 1: Cảnh báo khẩn cấp, 0: Bình thường

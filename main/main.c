@@ -204,13 +204,17 @@ void sensor_task(void *pvParameters) {
         prev_wake_us = t0_us;
 #endif
 
-        bool urgent_alert = mock_sensor_update_multirate(&data, tick_sec);
-        uint32_t publish_period = (data.power_mode == 1) ? PUBLISH_PERIOD_AC_SEC : PUBLISH_PERIOD_UPS_SEC;
-
         wifi_ap_record_t ap_info;
         if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
             data.wifi_rssi = ap_info.rssi;
+            data.wifi_connected = true;
+        } else {
+            data.wifi_connected = false;
         }
+        data.mqtt_connected = s_is_connected;
+
+        bool urgent_alert = mock_sensor_update_multirate(&data, tick_sec);
+        uint32_t publish_period = (data.power_mode == 1) ? PUBLISH_PERIOD_AC_SEC : PUBLISH_PERIOD_UPS_SEC;
 
         if (urgent_alert || (tick_sec - last_publish_sec >= publish_period)) {
             last_publish_sec = tick_sec;

@@ -81,9 +81,6 @@ bool offline_storage_save(const sensor_data_t *data) {
     rec.rh             = data->rh;
     rec.lux            = data->lux;
     rec.pm25           = data->pm25;
-    rec.so2_ppb        = data->so2_ppb;
-    rec.no2_ppb        = data->no2_ppb;
-    rec.voc_ppb        = data->voc_ppb;
     rec.co2_ppm        = data->co2_ppm;
     rec.librarian_spk  = (uint8_t)data->librarian_spk;
     rec.alert_flag     = (uint8_t)data->alert_flag;

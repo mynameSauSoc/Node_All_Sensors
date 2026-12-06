@@ -15,8 +15,8 @@ main/
 ├── [Tầng 2 - Hardware Drivers]
 │   ├── audio_i2s.h / .c     # I2S0 Rx (INMP441 16kHz, lọc A-weighting IEC 61672-1) + I2S1 Tx (MAX98357A Loa 1W)
 │   ├── led_alert.h / .c     # PWM 3 màu (50Hz) lai 2 tầng: Tầng 1 biên tự trị + Tầng 2 lệnh SET_LED_STATE từ Server
-│   ├── drv_i2c_sensors.h/.c # Shared I2C Bus (100kHz): BH1750 (0x23), SHT30 (0x44), SCD40 (0x62), OLED (0x3C)
-│   └── drv_adc_sensors.h/.c # ADC1: Bụi Sharp GP2Y10 (xung 280us/320us + cầu 10k:20k x1.5), Gas, Pin UPS 18650
+│   ├── drv_i2c_sensors.h/.c # Shared I2C Bus (100kHz): BH1750 (0x23), SHT30 (0x44), SCD40 (0x62), OLED 1.3" SH1106 (0x3C)
+│   └── drv_adc_sensors.h/.c # ADC1_CH2: Bụi Sharp GP2Y1014AU0F (xung 280us/320us + cầu phân áp 10k:20k x1.5)
 │
 ├── [Tầng 3 - System Services]
 │   ├── ota_remote_cfg.h / .c# Flash NVS, I2C Plug-and-Play scan, lệnh MQTT, HTTP OTA, Web Portal 192.168.4.1
