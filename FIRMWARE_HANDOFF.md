@@ -66,3 +66,14 @@ Toàn bộ **15/15 chân tín hiệu** trong [main/app_config.h](./main/app_conf
 5. **Tài liệu liên quan:**
    - Bàn giao cho Châu: [`BAN_GIAO_CAP_NHAT_CHO_CHAU.md`](./BAN_GIAO_CAP_NHAT_CHO_CHAU.md)
    - Ý tưởng phát triển tiếp theo: [`HUONG_PHAT_TRIEN_SAU.md`](./HUONG_PHAT_TRIEN_SAU.md)
+
+---
+
+## 6. Bản đồ Workspace cho Phiên làm việc mới (Next Session Context)
+
+| Khu vực | Đường dẫn / Repo | Trạng thái hiện tại (07/12/2026) |
+|---|---|---|
+| **Firmware ESP32-S3 (`v1.2.5`)** | `d:\esp\Node_All_Sensors` (`mynameSauSoc/Node_All_Sensors`, nhánh `main`) | Đã build sạch (`idf.py build` 0 lỗi, `0xe4d40` B), khớp 100% `Node1.PcbDoc`, ESP32-S3 N8R8 (`8MB` Flash), OLED 1.3" SH1106. |
+| **Server / Web (`AIoTLibTQB`)** | `D:\AIoTLibTQB` (`tranchau07/AIoTLibTQB`) | Đã rebase `main` lên `origin/main` (`09c5045`) + giữ commit local `12576c1` (`acl.conf`); có sẵn `origin/chore/oracle-free-deploy` (`0429646`) và `origin/fix/rbac-zone-hardening` (`cc69090`). Container Docker đã dừng sạch (`docker compose down`). |
+| **Báo cáo Đồ án (HUST 2019)** | `d:\ĐỒ ÁN TỐT NGHIỆP\docs\report\report_thesis_tqb.md` $\rightarrow$ `03_TAI_LIEU_BAO_CAO_CHINH_THUC\DO_AN_TOT_NGHIEP_HE_THONG_IOT_QUAN_LY_TIENG_ON_VA_VI_KHI_HAU_THU_VIEN_TQB.docx` | Đã đồng bộ & biên dịch lại `.docx` (`6` chương, `32` hình, `7` bảng, `6` công thức); đã xóa các bản nháp cũ. |
+| **Việc cần làm ở phiên mới** | 1) Chạy `git fetch` ở `D:\AIoTLibTQB` kiểm tra các bản vá Châu đã push (`1883:1883`, `co2`, `is_replay`, simulator `cmd.command`).<br>2) Khởi chạy lại Docker (`docker compose up -d`) & test tích hợp khi có mạch ESP32-S3 thật (`idf.py -p COMx flash monitor`). | Chỉ cần đọc file này + `BAN_GIAO_CAP_NHAT_CHO_CHAU.md` là tiếp tục được ngay. |
